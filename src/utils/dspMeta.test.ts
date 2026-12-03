@@ -1,7 +1,14 @@
 /** Tests that the metadata table covers the firmware blocks and is self-consistent. */
 import { describe, expect, it } from 'vitest';
 import type { DspBlockKey } from '@/protocol/types';
-import { BLOCK_META, STATIC_PIPELINE, blockGroup, blocksInGroup, validateParam } from './dspMeta';
+import {
+  BLOCK_META,
+  STATIC_PIPELINE,
+  blockGroup,
+  blocksInGroup,
+  pipelineForDevice,
+  validateParam,
+} from './dspMeta';
 
 /** Sample `caps.blocks` as advertised by current firmware. */
 const SAMPLE_CAPS_BLOCKS: DspBlockKey[] = [
@@ -16,9 +23,9 @@ const SAMPLE_CAPS_BLOCKS: DspBlockKey[] = [
   'softGate',
   'notch',
   'agc',
-  'matchedFilter',
   'firBank',
   'spectrum',
+  'detectFilter',
 ];
 
 describe('BLOCK_META', () => {
@@ -59,10 +66,20 @@ describe('BLOCK_META', () => {
     expect([p('agc', 'tauS')?.min, p('agc', 'tauS')?.max]).toEqual([0.05, 30]);
     expect(p('filterBank', 'preset')?.options?.map((o) => o.value)).toEqual([0, 1, 2, 3]);
     expect(p('notch', 'hz')?.options?.map((o) => o.value)).toEqual([50, 60]);
+    expect(p('detectFilter', 'notchHz')).toMatchObject({
+      kind: 'select',
+      default: 0,
+      options: [
+        { value: 0, title: 'Off' },
+        { value: 50, title: '50 Hz' },
+        { value: 60, title: '60 Hz' },
+      ],
+    });
+    expect(p('detectFilter', 'preset')).toMatchObject({ kind: 'select', default: 1 });
+    expect(p('detectFilter', 'preset')?.options?.map((o) => o.value)).toEqual([0, 1, 2, 3]);
     for (const [b, k] of [
       ['agc', 'gainDb'],
       ['beatRate', 'calPpm'],
-      ['matchedFilter', 'score'],
     ] as const) {
       expect(p(b, k)?.readOnly).toBe(true);
     }
@@ -87,6 +104,25 @@ describe('groups', () => {
   });
 });
 
+describe('pipelineForDevice', () => {
+  it('keeps the detector and USB audio on separate branches', () => {
+    const graph = pipelineForDevice(SAMPLE_CAPS_BLOCKS, STATIC_PIPELINE);
+    const byKey = new Map(graph.map((node) => [node.key, node]));
+    expect(byKey.get('detectFilter')).toMatchObject({ group: 'analysis', inputs: ['input'] });
+    expect(byKey.get('noiseFloor')?.inputs).toEqual(['detectFilter']);
+    expect(byKey.get('eventDetect')?.inputs).toEqual(['detectFilter', 'noiseFloor']);
+    expect(byKey.get('notch')).toMatchObject({ group: 'process', inputs: ['input'] });
+  });
+
+  it('routes older devices without a detection filter from the raw input in the fallback', () => {
+    const blocks = SAMPLE_CAPS_BLOCKS.filter((key) => key !== 'detectFilter');
+    const graph = pipelineForDevice(blocks);
+    expect(graph.some((node) => node.key === 'detectFilter')).toBe(false);
+    expect(graph.find((node) => node.key === 'noiseFloor')?.inputs).toEqual(['input']);
+    expect(graph.find((node) => node.key === 'eventDetect')?.inputs).toEqual(['input', 'noiseFloor']);
+  });
+});
+
 describe('validateParam', () => {
   const vph = BLOCK_META.beatRate.params.find((x) => x.key === 'vph');
   it('accepts auto and 3600..72000 integers only', () => {
@@ -97,5 +133,19 @@ describe('validateParam', () => {
     expect(validateParam(vph, 72001)).not.toBeNull();
     expect(validateParam(vph, 21600.5)).not.toBeNull();
     expect(validateParam(vph, NaN)).not.toBeNull();
+  });
+});
+
+describe('beatRate timing params', () => {
+  it('offers timingLandmark as an Unlock / Drop select and settleS as a 0..60 s slider', () => {
+    const land = BLOCK_META.beatRate.params.find((x) => x.key === 'timingLandmark');
+    expect(land?.kind).toBe('select');
+    expect(land?.options?.map((o) => o.title)).toEqual(['Unlock', 'Drop']);
+    const settle = BLOCK_META.beatRate.params.find((x) => x.key === 'settleS');
+    expect([settle?.kind, settle?.min, settle?.max, settle?.default]).toEqual(['slider', 0, 60, 0]);
+  });
+
+  it('has no matched filter block', () => {
+    expect(Object.keys(BLOCK_META)).not.toContain('matchedFilter');
   });
 });

@@ -1,6 +1,6 @@
 /**
  * DSP telemetry model: level meters, noise floor, AGC gain, clip / limiter
- * counters, matched-filter score, spectrum peaks and CPU timing, derived from
+ * counters, spectrum peaks and CPU timing, derived from
  * the signal the active watch model produces and from which blocks are
  * enabled in the {@link DspStateStore}.
  *
@@ -10,7 +10,7 @@
  * limiter lets PCM24 clip instead, the AGC drifts toward `target` within
  * +-12 dB with time constant `tauS` and reports 0 when off.
  */
-import type { DspBlockKey, DspMatched, DspMetrics, DspSpectrum, DspTiming } from '@/protocol/types';
+import type { DspBlockKey, DspMetrics, DspSpectrum, DspTiming } from '@/protocol/types';
 import { clamp } from '../mathutil';
 import type { Rng } from '../rng';
 import { BLOCK_ORDER, PROCESS_BLOCKS, type DspStateStore } from '../dspState';
@@ -45,9 +45,9 @@ const BLOCK_COST_US: Readonly<Record<DspBlockKey, number>> = {
   softGate: 22,
   notch: 28,
   agc: 25,
-  matchedFilter: 110,
   firBank: 150,
   spectrum: 95,
+  detectFilter: 178,
 };
 const BLOCK_SAMPLES = 240;
 
@@ -59,7 +59,6 @@ export class DspModel {
   private limFrac = 0;
   private clip = 0;
   private lim = 0;
-  private ticksSeen = 0;
   private runS = 0;
   private lastSignal: SignalInput | null = null;
   private lastPre = 0;
@@ -79,7 +78,6 @@ export class DspModel {
     this.lim = 0;
     this.clipFrac = 0;
     this.limFrac = 0;
-    this.ticksSeen = 0;
     this.runS = 0;
     this.timingMean = 0;
     this.timingMax = 0;
@@ -101,7 +99,6 @@ export class DspModel {
     this.runS += dtS;
     this.lastSignal = sig;
     const ticks = sig.active ? sig.rate * dtS : 0;
-    this.ticksSeen += ticks;
     const pre = this.prePeak(sig);
     this.lastPre = pre;
     // AGC: drift toward target peak within +-12 dB.
@@ -130,7 +127,6 @@ export class DspModel {
       this.limFrac -= l;
       this.clipFrac -= c;
     }
-    st.live.matchScore = this.matchScore(st);
   }
 
   /** @param st DSP state. @returns The `getMetrics` payload. */
@@ -151,20 +147,8 @@ export class DspModel {
       postRms,
       noiseFloor: noise,
       agcGainDb: this.agcDb,
-      matchScore: this.matchScore(st),
       clipCount: this.clip,
       limiterCount: this.lim,
-    };
-  }
-
-  /** @param st DSP state. @returns The `getMatched` payload. */
-  matched(st: DspStateStore): DspMatched {
-    const learned = st.enabled('matchedFilter') && this.ticksSeen >= 16;
-    return {
-      score: this.matchScore(st),
-      templatePeak: learned ? (this.lastSignal?.peak ?? 0) : 0,
-      templateLen: learned ? 480 : 0,
-      learned,
     };
   }
 
@@ -244,11 +228,5 @@ export class DspModel {
 
   private chainDb(st: DspStateStore): number {
     return this.chainDbBeforeAgc(st) + (st.enabled('agc') ? this.agcDb : 0);
-  }
-
-  private matchScore(st: DspStateStore): number {
-    if (!st.enabled('matchedFilter') || this.ticksSeen < 4) return 0;
-    const learn = 1 - Math.exp(-this.ticksSeen / 40);
-    return Math.round((0.35 + 0.55 * learn + this.rng.range(-0.02, 0.02)) * 1000) / 1000;
   }
 }

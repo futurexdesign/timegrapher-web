@@ -10,8 +10,9 @@ describe('assignColumns', () => {
     expect(c.get('notch')).toBe(1);
     expect(c.get('limiter')).toBe(7);
     expect(c.get('usb')).toBe(9);
-    expect(c.get('eventDetect')).toBe(2);
-    expect(c.get('beatRate')).toBe(3);
+    expect(c.get('detectFilter')).toBe(1);
+    expect(c.get('eventDetect')).toBe(3);
+    expect(c.get('beatRate')).toBe(4);
     // post-limiter tap sits after the limiter
     expect(c.get('levelMeter')).toBe(8);
   });
@@ -30,6 +31,7 @@ describe('layoutPipeline', () => {
     const l = layoutPipeline(STATIC_PIPELINE);
     const by = new Map(l.nodes.map((n) => [n.key, n]));
     expect(by.get('agc')?.row).toBe(0);
+    expect(by.get('detectFilter')?.row).toBeGreaterThan(0);
     expect(by.get('spectrum')?.row).toBeGreaterThan(0);
     const seen = new Set<string>();
     for (const n of l.nodes) {

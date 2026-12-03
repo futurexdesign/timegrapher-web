@@ -10,6 +10,7 @@
 import { computed, ref, watch } from 'vue';
 import ConnectPrompt from '@/components/ConnectPrompt.vue';
 import AdvancedSection from '@/components/settings/AdvancedSection.vue';
+import BeatDiagnosticsSection from '@/components/settings/BeatDiagnosticsSection.vue';
 import AppearanceSection from '@/components/settings/AppearanceSection.vue';
 import DeviceInfoSection from '@/components/settings/DeviceInfoSection.vue';
 import DeviceModeSection from '@/components/settings/DeviceModeSection.vue';
@@ -58,6 +59,9 @@ const open = ref<string[]>(['mode', 'info']);
         </v-expansion-panel>
         <v-expansion-panel value="performance" title="Performance">
           <v-expansion-panel-text><PerformanceSection /></v-expansion-panel-text>
+        </v-expansion-panel>
+        <v-expansion-panel value="beat" title="Beat analysis">
+          <v-expansion-panel-text><BeatDiagnosticsSection /></v-expansion-panel-text>
         </v-expansion-panel>
         <v-expansion-panel value="link" title="Link">
           <v-expansion-panel-text><LinkSection /></v-expansion-panel-text>

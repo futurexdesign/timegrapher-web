@@ -50,6 +50,8 @@ export function createSimHarness(): ContractHarness {
         timebase: { crystalPpm: SIM_EXPECTED.calPpm, driftPpm: 0, walkPpmPerSqrtS: 0 },
         gpsParams: { fixAfterS: 20 },
         signalScaleMax: 50,
+        // Standalone: the device times the beats itself (usbMic reports analysis 'off').
+        mode: 'standalone',
       });
       await h.run(transport.open());
       return transport;

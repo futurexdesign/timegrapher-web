@@ -1,7 +1,7 @@
 /**
  * Shared types for the quartz-watch models (motor, LCD, tuning fork).
  */
-import type { TimebaseSource } from '@/protocol/types';
+import type { AnalysisState, TimebaseSource } from '@/protocol/types';
 
 /** What is physically on the stand. Only the matching engine mode sees a signal. */
 export type WatchKind = 'none' | 'mechanical' | 'motor' | 'lcd' | 'fork';
@@ -77,6 +77,8 @@ export interface QuartzContext {
   calPpm: number;
   /** Where the correction came from. */
   calSource: TimebaseSource;
+  /** Timing engine runs (default 'on'); 'off' in `usbMic` mode: nothing is measured. */
+  analysis?: AnalysisState;
 }
 
 /** Hard limits of the quartz settings (firmware `quartz_engine.cpp`). */

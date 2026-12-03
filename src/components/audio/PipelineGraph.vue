@@ -12,10 +12,9 @@
  */
 import { computed } from 'vue';
 import { useDisplay } from 'vuetify';
-import type { PipelineNode } from '@/protocol/types';
 import { useConnectionStore } from '@/stores/connection';
 import { useDspStateStore } from '@/stores/dspState';
-import { STATIC_PIPELINE, blockMeta } from '@/utils/dspMeta';
+import { blockMeta, pipelineForDevice } from '@/utils/dspMeta';
 import { layoutPipeline, type LayoutNode } from '@/utils/pipelineLayout';
 
 const emit = defineEmits<{
@@ -41,8 +40,8 @@ const SHORT: Record<string, string> = {
   agc: 'AGC',
   limiter: 'Limiter',
   levelMeter: 'Levels',
-  matchedFilter: 'Matched',
   spectrum: 'Spectrum',
+  detectFilter: 'Detect filter',
   noiseFloor: 'Noise',
   eventDetect: 'Detect',
   eventLog: 'Log',
@@ -50,12 +49,9 @@ const SHORT: Record<string, string> = {
 };
 
 /** Pipeline nodes: device graph or fallback, without blocks the device lacks. */
-const pipeline = computed<PipelineNode[]>(() => {
-  const caps = connection.caps;
-  const src = caps?.pipeline && caps.pipeline.length > 0 ? caps.pipeline : STATIC_PIPELINE;
-  const present = new Set<string>(caps?.blocks ?? []);
-  return src.filter((n) => blockMeta(n.key) === undefined || present.has(n.key));
-});
+const pipeline = computed(() =>
+  pipelineForDevice(connection.caps?.blocks ?? [], connection.caps?.pipeline),
+);
 
 const layout = computed(() =>
   layoutPipeline(pipeline.value, { columnsPerBand: display.xs.value ? 4 : 10 }),

@@ -10,7 +10,7 @@
  */
 import { ref, shallowRef, watch } from 'vue';
 import { defineStore } from 'pinia';
-import type { DspError, DspEvent, DspTiming, HidLinkStatus } from '@/protocol/types';
+import type { DspBeatRate, DspError, DspEvent, DspTiming, HidLinkStatus } from '@/protocol/types';
 import { useConnectionStore } from './connection';
 import { useSnackbarStore } from './snackbar';
 import { useSubscriptionsStore } from './subscriptions';
@@ -37,6 +37,8 @@ export const useDiagnosticsStore = defineStore('diagnostics', () => {
   const timing = ref<DspTiming | null>(null);
   /** Latest getLink result: both links, BLE counters and control ownership. */
   const link = ref<HidLinkStatus | null>(null);
+  /** Latest getBeat result (beat-analysis diagnostics: stretch, cuts, timing source). */
+  const beat = shallowRef<DspBeatRate | null>(null);
   /** Fault log, oldest first as returned by the device. */
   const errors = shallowRef<DspError[]>([]);
   /** Most recent detected events. */
@@ -45,6 +47,7 @@ export const useDiagnosticsStore = defineStore('diagnostics', () => {
   const liveEvents = ref(false);
   let timingErrorShown = false;
   let linkErrorShown = false;
+  let beatErrorShown = false;
   let offError: (() => void) | null = null;
   let offEvent: (() => void) | null = null;
   let attached = 0;
@@ -105,6 +108,36 @@ export const useDiagnosticsStore = defineStore('diagnostics', () => {
   /** Stops one getLink polling user. */
   function stopLinkPolling(): void {
     linkPoller.stop();
+  }
+
+  /**
+   * Reads getBeat once for the beat-analysis diagnostics.
+   * @param quiet Suppress repeated error snackbars (polling).
+   */
+  async function refreshBeat(quiet = false): Promise<boolean> {
+    if (!connection.isConnected) return false;
+    try {
+      beat.value = await connection.requireTransport().request('getBeat');
+      beatErrorShown = false;
+      return true;
+    } catch (e) {
+      if (!quiet || !beatErrorShown) snackbar.error(e, 'getBeat failed');
+      beatErrorShown = true;
+      return false;
+    }
+  }
+
+  const beatPoller = createPoller(async () => {
+    await refreshBeat(true);
+  });
+
+  /** Starts (reference counted) 1 Hz polling of getBeat. */
+  function startBeatPolling(): void {
+    beatPoller.start();
+  }
+  /** Stops one getBeat polling user. */
+  function stopBeatPolling(): void {
+    beatPoller.stop();
   }
 
   /** Clears the device timing statistics (`resetTiming`) and re-reads them. */
@@ -206,6 +239,8 @@ export const useDiagnosticsStore = defineStore('diagnostics', () => {
   function reset(): void {
     timing.value = null;
     link.value = null;
+    beat.value = null;
+    beatErrorShown = false;
     errors.value = [];
     events.value = [];
     timingErrorShown = false;
@@ -222,6 +257,7 @@ export const useDiagnosticsStore = defineStore('diagnostics', () => {
   return {
     timing,
     link,
+    beat,
     errors,
     events,
     liveEvents,
@@ -232,6 +268,9 @@ export const useDiagnosticsStore = defineStore('diagnostics', () => {
     refreshLink,
     startLinkPolling,
     stopLinkPolling,
+    refreshBeat,
+    startBeatPolling,
+    stopBeatPolling,
     resetTiming,
     refreshErrors,
     clearErrors,

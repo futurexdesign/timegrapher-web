@@ -6,9 +6,9 @@
  * Rules mirrored here:
  *  - order across a patch: `bypass`, then `quartz`, then `blocks`; blocks are
  *    visited in firmware enum order, `enabled` before `params`;
- *  - read-only params (`calPpm`, `agc.gainDb`, `matchedFilter.score`) are ignored;
- *  - enabling a process block, and writing `gain.db`, `*.preset` or `notch.hz`,
- *    clears bypass (and those params also enable the block);
+ *  - read-only params (`calPpm`, `agc.gainDb`) are ignored;
+ *  - enabling a process block, or writing a listening filter preset,
+ *    `gain.db` or `notch.hz`, clears bypass;
  *  - a range error replies `badParam` (`"patch rejected"` for blocks, the
  *    field name for quartz) and nothing applied earlier is rolled back;
  *  - writing the current quartz mode again does not restart the measurement.
@@ -37,9 +37,9 @@ export const BLOCK_ORDER: readonly DspBlockKey[] = [
   'softGate',
   'notch',
   'agc',
-  'matchedFilter',
   'firBank',
   'spectrum',
+  'detectFilter',
 ];
 
 /** Blocks that belong to the audio process path (enabling one clears bypass). */
@@ -71,8 +71,6 @@ export interface LiveValues {
   calPpm: number;
   /** Live AGC gain (`agc.gainDb`). */
   agcGainDb: number;
-  /** Latest matched-filter score. */
-  matchScore: number;
 }
 
 /** Notifications from the store to the device. */
@@ -105,6 +103,8 @@ const PARAM_SPECS: Readonly<Record<string, readonly ParamSpec[]>> = {
     { json: 'calPpm', writable: false },
     { json: 'windowS', writable: true },
     { json: 'avgS', writable: true },
+    { json: 'timingLandmark', writable: true },
+    { json: 'settleS', writable: true },
   ],
   softGate: [
     { json: 'floorDb', writable: true },
@@ -117,12 +117,11 @@ const PARAM_SPECS: Readonly<Record<string, readonly ParamSpec[]>> = {
     { json: 'tauS', writable: true },
     { json: 'gainDb', writable: false },
   ],
-  matchedFilter: [
-    { json: 'threshold', writable: true },
-    { json: 'learn', writable: true },
-    { json: 'score', writable: false },
-  ],
   spectrum: [{ json: 'stride', writable: true }],
+  detectFilter: [
+    { json: 'notchHz', writable: true },
+    { json: 'preset', writable: true },
+  ],
 };
 
 const PATCH_REJECTED = 'patch rejected';
@@ -146,7 +145,7 @@ export class DspStateStore {
   /** Master process-path gate. */
   bypass = true;
   /** Live values the device keeps current. */
-  live: LiveValues = { calPpm: 0, agcGainDb: 0, matchScore: 0 };
+  live: LiveValues = { calPpm: 0, agcGainDb: 0 };
   /** Change hooks. */
   hooks: DspStateHooks = {};
 
@@ -162,9 +161,9 @@ export class DspStateStore {
     softGate: false,
     notch: false,
     agc: false,
-    matchedFilter: false,
     firBank: false,
     spectrum: false,
+    detectFilter: false,
   };
 
   private readonly params: Record<string, ParamTable> = {
@@ -172,12 +171,12 @@ export class DspStateStore {
     filterBank: { preset: 0 },
     firBank: { preset: 0 },
     eventDetect: { threshold: 6, prerollMs: 25, tailMs: 25 },
-    beatRate: { liftAngle: 51, vph: 0, windowS: 6, avgS: 10 },
+    beatRate: { liftAngle: 51, vph: 0, windowS: 6, avgS: 10, timingLandmark: 1, settleS: 0 },
     softGate: { floorDb: -12, attackMs: 1, releaseMs: 40 },
     notch: { hz: 60 },
     agc: { target: 0.35, tauS: 1.5 },
-    matchedFilter: { threshold: 0.35, learn: 1 },
     spectrum: { stride: 1 },
+    detectFilter: { notchHz: 0, preset: 1 },
   };
 
   /** @param quartz The quartz engine (settings are served from it). */
@@ -213,6 +212,7 @@ export class DspStateStore {
   /** @returns The full `getState` snapshot. */
   getState(): DspState {
     const p = (b: string, n: string): number => fmt6(this.param(b, n));
+    const detectNotchHz = this.param('detectFilter', 'notchHz');
     const blocks: DspBlocksState = {
       levelMeter: { enabled: this.en.levelMeter, params: {} },
       gain: { enabled: this.en.gain, params: { db: p('gain', 'db') } },
@@ -237,6 +237,8 @@ export class DspStateStore {
           calPpm: fmt6(this.live.calPpm),
           windowS: p('beatRate', 'windowS'),
           avgS: p('beatRate', 'avgS'),
+          timingLandmark: this.param('beatRate', 'timingLandmark') === 1 ? 1 : 0,
+          settleS: p('beatRate', 'settleS'),
         },
       },
       noiseFloor: { enabled: this.en.noiseFloor, params: {} },
@@ -258,16 +260,15 @@ export class DspStateStore {
           gainDb: fmt6(this.live.agcGainDb),
         },
       },
-      matchedFilter: {
-        enabled: this.en.matchedFilter,
-        params: {
-          threshold: p('matchedFilter', 'threshold'),
-          learn: p('matchedFilter', 'learn'),
-          score: fmt6(this.live.matchScore),
-        },
-      },
       firBank: { enabled: this.en.firBank, params: { preset: this.preset('firBank') } },
       spectrum: { enabled: this.en.spectrum, params: { stride: p('spectrum', 'stride') } },
+      detectFilter: {
+        enabled: this.en.detectFilter,
+        params: {
+          notchHz: detectNotchHz === 50 || detectNotchHz === 60 ? detectNotchHz : 0,
+          preset: this.preset('detectFilter'),
+        },
+      },
     };
     const state: DspState = { bypass: this.bypass, blocks };
     if (this.quartz.supported) state.quartz = this.quartz.settings();
@@ -298,7 +299,7 @@ export class DspStateStore {
     }
   }
 
-  private preset(block: 'filterBank' | 'firBank'): 0 | 1 | 2 | 3 {
+  private preset(block: 'filterBank' | 'firBank' | 'detectFilter'): 0 | 1 | 2 | 3 {
     const v = this.param(block, 'preset');
     return v === 1 || v === 2 || v === 3 ? v : 0;
   }
@@ -342,13 +343,6 @@ export class DspStateStore {
         this.bypass = false;
         return true;
       }
-      case 'matchedFilter.threshold':
-        if (!inRange(0, 2)) return false;
-        t.threshold = v;
-        return true;
-      case 'matchedFilter.learn':
-        t.learn = v >= 0.5 ? 1 : 0;
-        return true;
       case 'spectrum.stride': {
         const s = Math.trunc(v);
         if (s < 1 || s > 16) return false;
@@ -388,11 +382,28 @@ export class DspStateStore {
         if (!inRange(1, 60)) return false;
         t.avgS = v;
         return true;
+      case 'beatRate.timingLandmark':
+        if (v !== 0 && v !== 1) return false;
+        t.timingLandmark = v;
+        this.hooks.onBeatParamChange?.();
+        return true;
+      case 'beatRate.settleS':
+        if (!inRange(0, 60)) return false;
+        t.settleS = v;
+        return true;
       case 'notch.hz':
         if (v !== 50 && v !== 60) return false;
         t.hz = v;
         this.en.notch = true;
         this.bypass = false;
+        return true;
+      case 'detectFilter.notchHz':
+        if (v !== 0 && v !== 50 && v !== 60) return false;
+        t.notchHz = v;
+        return true;
+      case 'detectFilter.preset':
+        if (!Number.isInteger(v) || !inRange(0, 3)) return false;
+        t.preset = v;
         return true;
       case 'agc.target':
         if (v <= 0 || v > 1) return false;

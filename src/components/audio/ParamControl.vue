@@ -21,12 +21,11 @@ const props = defineProps<{
 const dsp = useDspStateStore();
 const metrics = useMetricsStore();
 
-/** Current value: live metrics for AGC gain / match score, else the state. */
+/** Current value: live metrics for AGC gain, else the state. */
 const value = computed<number | undefined>(() => {
   if (props.param.kind === 'readonly') {
     const m = metrics.latest;
     if (m && props.blockKey === 'agc' && props.param.key === 'gainDb') return m.agcGainDb;
-    if (m && props.blockKey === 'matchedFilter' && props.param.key === 'score') return m.matchScore;
   }
   return dsp.paramValue(props.blockKey, props.param.key);
 });

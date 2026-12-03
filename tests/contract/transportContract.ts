@@ -92,7 +92,11 @@ export function runTransportContract(make: () => ContractHarness): void {
           expect(by.get(chain[i] ?? '')?.inputs).toEqual([chain[i - 1]]);
         }
         expect(by.get('levelMeter')?.inputs).toEqual(['input', 'limiter']);
-        expect(by.get('eventDetect')?.inputs).toEqual(['input', 'noiseFloor', 'matchedFilter']);
+        expect(by.get('eventDetect')?.inputs).toEqual(
+          caps.blocks.includes('detectFilter')
+            ? ['detectFilter', 'noiseFloor']
+            : ['input', 'noiseFloor'],
+        );
         expect(by.get('eventLog')?.inputs).toEqual(['eventDetect']);
         expect(by.get('beatRate')?.inputs).toEqual(['eventDetect']);
         if (caps.quartz) expect(by.get('quartz')?.inputs).toEqual(['input']);
@@ -240,7 +244,8 @@ export function runTransportContract(make: () => ContractHarness): void {
       it('replies busy to setDevice while the stream is open', async () => {
         if (!h.setUsbStreaming) return;
         h.setUsbStreaming(true);
-        const e = await errorOf(req('setDevice', { mode: 'standalone' }));
+        const other = (await req('getDevice')).mode === 'usbMic' ? 'standalone' : 'usbMic';
+        const e = await errorOf(req('setDevice', { mode: other }));
         expect(e.code).toBe('busy');
         expect(e.message).toBe('close the audio stream before changing mode');
         const s = await req('stop');

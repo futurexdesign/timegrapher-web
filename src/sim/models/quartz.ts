@@ -186,7 +186,7 @@ export class QuartzEngine {
    * @param ctx Environment.
    */
   state(ctx: QuartzContext): QuartzStateName {
-    if (this.mode === 'mechanical') return 'idle';
+    if (this.mode === 'mechanical' || ctx.analysis === 'off') return 'idle';
     if (!ctx.timebaseOk) return 'waitTimebase';
     if (ctx.sourceHz !== 48000) return 'unsupportedRate';
     if (this.done) return 'done';
@@ -212,7 +212,13 @@ export class QuartzEngine {
    */
   advance(dtS: number, ctx: QuartzContext): void {
     this.observe(ctx);
-    if (this.mode === 'mechanical' || !ctx.timebaseOk || ctx.sourceHz !== 48000 || this.done)
+    if (
+      this.mode === 'mechanical' ||
+      ctx.analysis === 'off' ||
+      !ctx.timebaseOk ||
+      ctx.sourceHz !== 48000 ||
+      this.done
+    )
       return;
     const x = 1 + ctx.xtalPpm * 1e-6;
     this.trueClock += dtS;
@@ -262,6 +268,7 @@ export class QuartzEngine {
     const out: DspQuartz = {
       mode: this.mode,
       state,
+      analysis: ctx.analysis ?? 'on',
       measurementId: this.measurementId,
       reason: '',
       sourceHz: ctx.sourceHz,
@@ -281,6 +288,10 @@ export class QuartzEngine {
       lcd: null,
       fork: null,
     };
+    if (out.analysis === 'off') {
+      out.reason = 'USB Audio mode';
+      return out;
+    }
     if (this.mode === 'mechanical') {
       out.reason = 'mechanical mode';
       return out;

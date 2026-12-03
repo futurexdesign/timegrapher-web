@@ -110,6 +110,26 @@ describe('DspStateStore', () => {
     expect(s.getState().blocks.filterBank?.enabled).toBe(false);
   });
 
+  it('stores detection filter settings while disabled and keeps audio bypass independent', () => {
+    const { s } = store();
+    expect(s.getState().blocks.detectFilter).toEqual({
+      enabled: false,
+      params: { notchHz: 0, preset: 1 },
+    });
+    s.applyPatch({ blocks: { detectFilter: { params: { notchHz: 60, preset: 3 } } } });
+    expect(s.getState().blocks.detectFilter).toEqual({
+      enabled: false,
+      params: { notchHz: 60, preset: 3 },
+    });
+    s.applyPatch({ blocks: { detectFilter: { enabled: true } } });
+    s.applyPatch({ blocks: { detectFilter: { params: { notchHz: 0, preset: 0 } } } });
+    expect(s.getState().blocks.detectFilter).toEqual({
+      enabled: true,
+      params: { notchHz: 0, preset: 0 },
+    });
+    expect(s.bypass).toBe(true);
+  });
+
   it('applies enabled before params within a block', () => {
     const { s } = store();
     s.applyPatch({ blocks: { gain: { enabled: false, params: { db: 3 } } } });
@@ -134,7 +154,18 @@ describe('DspStateStore', () => {
     bad({ softGate: { params: { floorDb: 1 } } });
     bad({ agc: { params: { target: 0 } } });
     bad({ spectrum: { params: { stride: 17 } } });
-    bad({ matchedFilter: { params: { threshold: 3 } } });
+    bad({ detectFilter: { params: { notchHz: 55 } } });
+    bad({ detectFilter: { params: { preset: 1.5 } } });
+    bad({ beatRate: { params: { timingLandmark: 2 } } });
+    bad({ beatRate: { params: { settleS: 61 } } });
     bad({ gain: { params: { db: NaN } } });
+  });
+
+  it('has no matched filter block and accepts timingLandmark and settleS', () => {
+    const { s } = store();
+    expect(s.getState().blocks).not.toHaveProperty('matchedFilter');
+    expect(s.getState().blocks.beatRate?.params).toMatchObject({ timingLandmark: 1, settleS: 0 });
+    s.applyPatch({ blocks: { beatRate: { params: { timingLandmark: 0, settleS: 12 } } } });
+    expect(s.getState().blocks.beatRate?.params).toMatchObject({ timingLandmark: 0, settleS: 12 });
   });
 });
