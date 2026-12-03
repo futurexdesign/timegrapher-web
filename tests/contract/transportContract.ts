@@ -113,8 +113,14 @@ export function runTransportContract(make: () => ContractHarness): void {
         const s = await req('getState');
         expect(s.bypass).toBe(true);
         expect(s.blocks.notch?.params.hz).toBe(60);
-        expect(s.blocks.eventDetect?.params).toEqual({ threshold: 6, prerollMs: 25, tailMs: 25 });
+        expect(s.blocks.eventDetect?.params).toEqual({
+          threshold: 6,
+          prerollMs: 25,
+          tailMs: 25,
+          detectSource: 0,
+        });
         expect(s.blocks.beatRate?.params.liftAngle).toBe(51);
+        expect(s.blocks.beatRate?.params.knockRatio).toBe(2.3);
         if ((await req('hello')).caps.quartz) expect(s.quartz?.mode).toBe('mechanical');
       });
 
@@ -420,7 +426,9 @@ export function runTransportContract(make: () => ContractHarness): void {
         if (!exp?.motorWithSDay || !h.attach) return;
         h.attach('motor');
         await req('setTimebase', { ppm: exp.calPpm });
-        await req('patchState', { patch: { quartz: { mode: 'motor', gateS: 0 } } });
+        await req('patchState', {
+          patch: { quartz: { mode: 'motor', gateS: 0, runMode: 'single' } },
+        });
         await req('subscribe', { quartzPulses: true });
         await req('start');
         notifies.length = 0;

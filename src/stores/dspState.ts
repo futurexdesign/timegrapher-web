@@ -196,6 +196,27 @@ export const useDspStateStore = defineStore('dspState', () => {
     write(`${key}.${param}`, key, param, value, debounceMs);
   }
 
+  /**
+   * Applies a multi-block patch at once (a preset): pending debounced edits
+   * are dropped first so they cannot land on top of it.
+   * @param patch Patch to send.
+   * @returns True on success.
+   */
+  async function applyPatch(patch: DspStatePatch): Promise<boolean> {
+    if (!connection.isConnected) return false;
+    generation++;
+    for (const p of pending.values()) clearTimeout(p.timer);
+    pending.clear();
+    optimistic.value = new Map();
+    try {
+      state.value = await connection.requireTransport().request('patchState', { patch });
+      return true;
+    } catch (e) {
+      snackbar.error(e, 'Preset');
+      return false;
+    }
+  }
+
   /** Cancels pending writes and forgets the snapshot (disconnect). */
   function clear(): void {
     for (const p of pending.values()) clearTimeout(p.timer);
@@ -225,6 +246,7 @@ export const useDspStateStore = defineStore('dspState', () => {
     setBypass,
     setEnabled,
     setParam,
+    applyPatch,
     clear,
   };
 });

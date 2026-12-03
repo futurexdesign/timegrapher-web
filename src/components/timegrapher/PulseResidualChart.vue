@@ -17,7 +17,9 @@ const colors = useChartColors();
 
 function build(): EChartsOption {
   const c = colors.value;
-  const res = pulseResiduals(store.pulses);
+  /* displayPulses: the previous repeat run stays on screen until the new
+   * one has enough pulses, so the chart does not blank at every gate. */
+  const res = pulseResiduals(store.displayPulses);
   const trace = (pol: 1 | -1): [number, number][] =>
     res.filter((p) => p.polarity === pol).map((p) => [p.tS, p.resUs]);
   const axis = { color: c.text };

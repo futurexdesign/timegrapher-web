@@ -17,7 +17,12 @@ import type {
 } from '@/protocol/types';
 import { createVirtualTransport, type VirtualVariantId } from '@/sim'; // FACTORY HOOK: virtual device
 import { DeviceError, type Transport, type TransportKind } from '@/transport/Transport';
-import { WebBleTransport, isWebBleAvailable, isWebBleSupported } from '@/transport/WebBleTransport';
+import {
+  WebBleTransport,
+  isWebBleAvailable,
+  isWebBleSupported,
+  type BleWriteMode,
+} from '@/transport/WebBleTransport';
 import { WebHidTransport, isWebHidSupported } from '@/transport/WebHidTransport';
 import { BEATS_PACKED_FORMAT, HID_PROTOCOL_VERSION } from '@/protocol/constants';
 import { useSnackbarStore } from './snackbar';
@@ -66,6 +71,22 @@ function ownerFromBusy(message: string): HidLinkKind | null {
 export interface ConnectOptions {
   /** Board the `virtual` transport imitates (default: the Pico 2 without BLE). */
   virtualVariant?: VirtualVariantId;
+  /** RX write method for `webble` (default: the saved preference). */
+  bleWriteMode?: BleWriteMode;
+}
+
+/** localStorage key of the BLE write-mode preference. */
+export const BLE_WRITE_MODE_KEY = 'timegrapher.bleWriteMode';
+
+/** @returns The saved BLE write mode ('withResponse' when unset or unreadable). */
+function loadBleWriteMode(): BleWriteMode {
+  try {
+    return localStorage.getItem(BLE_WRITE_MODE_KEY) === 'withoutResponse'
+      ? 'withoutResponse'
+      : 'withResponse';
+  } catch {
+    return 'withResponse';
+  }
 }
 
 /** Builds a transport for a kind. Overridable for tests. */
@@ -83,7 +104,7 @@ export const defaultTransportFactory: TransportFactory = (kind, opts) => {
     case 'webhid':
       return new WebHidTransport();
     case 'webble':
-      return new WebBleTransport();
+      return new WebBleTransport({ writeMode: opts?.bleWriteMode });
     case 'virtual':
       return createVirtualTransport({ variant: opts?.virtualVariant });
   }
@@ -156,6 +177,23 @@ export const useConnectionStore = defineStore('connection', () => {
   const ownershipEpoch = ref(0);
   /** `true` when Web Bluetooth exists and reports a usable radio. */
   const webBleAvailable = ref(false);
+  /** RX write method for Bluetooth connections (persisted; used on the next connect). */
+  const bleWriteMode = ref<BleWriteMode>(loadBleWriteMode());
+  /** Write method of the open Bluetooth session, or null. */
+  const sessionBleWriteMode = ref<BleWriteMode | null>(null);
+
+  /**
+   * Saves the Bluetooth write-mode preference (applies from the next connect).
+   * @param m Write mode.
+   */
+  function setBleWriteMode(m: BleWriteMode): void {
+    bleWriteMode.value = m;
+    try {
+      localStorage.setItem(BLE_WRITE_MODE_KEY, m);
+    } catch {
+      /* private mode: keep it for this session only */
+    }
+  }
   let offDisconnect: (() => void) | null = null;
   let offNotify: (() => void) | null = null;
 
@@ -259,6 +297,7 @@ export const useConnectionStore = defineStore('connection', () => {
     offNotify = null;
     takeoverRequest.value = null;
     transport.value = null;
+    sessionBleWriteMode.value = null;
     hello.value = null;
     kind.value = null;
     status.value = 'disconnected';
@@ -276,11 +315,13 @@ export const useConnectionStore = defineStore('connection', () => {
     kind.value = k;
     lastError.value = null;
     let t: Transport | null = null;
+    const writeMode = opts?.bleWriteMode ?? bleWriteMode.value;
     try {
-      const live = factory(k, opts);
+      const live = factory(k, k === 'webble' ? { ...opts, bleWriteMode: writeMode } : opts);
       t = live;
       await live.open();
       transport.value = live;
+      sessionBleWriteMode.value = k === 'webble' ? writeMode : null;
       offDisconnect = live.onDisconnect((reason) => {
         const taken = TAKEOVER_REASON.exec(reason ?? '');
         if (taken?.[1] === 'usbHid' || taken?.[1] === 'ble') {
@@ -389,6 +430,9 @@ export const useConnectionStore = defineStore('connection', () => {
     deviceLabel,
     lastError,
     webBleAvailable,
+    bleWriteMode,
+    sessionBleWriteMode,
+    setBleWriteMode,
     takeoverRequest,
     ownershipEpoch,
     confirmTakeover,

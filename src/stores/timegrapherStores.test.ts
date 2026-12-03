@@ -332,6 +332,31 @@ describe('quartz store', () => {
     expect(qs.pulses).toHaveLength(0);
   });
 
+  it('shows the previous measurement until the new one has 3 pulses (repeat)', () => {
+    setActivePinia(createPinia());
+    const qs = useQuartzStore();
+    qs.ingestQuartz(q(1));
+    for (let s = 0; s < 5; s++) qs.ingestPulse(p(1, s));
+    qs.ingestQuartz(q(2));
+    expect(qs.pulses).toHaveLength(0);
+    expect(qs.displayPulses).toHaveLength(5);
+    qs.ingestPulse(p(2, 0));
+    qs.ingestPulse(p(2, 1));
+    expect(qs.displayPulses.every((x) => x.measurementId === 1)).toBe(true);
+    qs.ingestPulse(p(2, 2));
+    expect(qs.displayPulses).toHaveLength(3);
+    expect(qs.displayPulses.every((x) => x.measurementId === 2)).toBe(true);
+  });
+
+  it('a mode change drops the previous measurement too', async () => {
+    await setup();
+    const qs = useQuartzStore();
+    qs.ingestQuartz(q(1));
+    for (let s = 0; s < 5; s++) qs.ingestPulse(p(1, s));
+    await qs.setMode('lcd');
+    expect(qs.displayPulses).toHaveLength(0);
+  });
+
   it('maps mode selection to patchState {quartz:{mode}}', async () => {
     const t = await setup();
     const qs = useQuartzStore();
@@ -342,5 +367,7 @@ describe('quartz store', () => {
     });
     await qs.setGate(60);
     expect(t.log.at(-1)?.body).toEqual({ patch: { quartz: { gateS: 60 } } });
+    await qs.setRunMode('continuous');
+    expect(t.log.at(-1)?.body).toEqual({ patch: { quartz: { runMode: 'continuous' } } });
   });
 });

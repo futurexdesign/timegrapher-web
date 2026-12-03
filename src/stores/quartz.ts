@@ -5,7 +5,11 @@
  * Mode selection is `patchState {quartz:{mode}}`; selecting a different mode
  * starts a new measurement. `mechanical` is also a value of that field, so
  * {@link setMode}('mechanical') switches back to the mechanical analysis.
- * Pulses are kept per measurement: a new `measurementId` drops the history.
+ * Pulses are kept per measurement: a new `measurementId` starts a new list.
+ * The previous measurement's pulses stay available ({@link displayPulses})
+ * until the new one has enough to plot, because in the `repeat` run mode the
+ * firmware starts a new measurement at every gate and the chart must not
+ * blank each time.
  */
 import { computed, ref, shallowRef, watch } from 'vue';
 import { defineStore } from 'pinia';
@@ -13,6 +17,7 @@ import type {
   DspQuartz,
   DspQuartzPulse,
   QuartzMode,
+  QuartzRunMode,
   QuartzState,
   QuartzStatePatch,
 } from '@/protocol/types';
@@ -27,6 +32,8 @@ export const QUARTZ_OWNER = 'timegrapher.quartz';
 export const QUARTZ_CLAIM = { quartzHz: 2, quartzPulses: true } as const;
 /** Max retained pulses of one measurement. */
 export const PULSE_CAP = 4096;
+/** Pulses a new measurement needs before the chart switches to it. */
+export const MIN_DISPLAY_PULSES = 3;
 
 /** Pinia store for quartz measurement. */
 export const useQuartzStore = defineStore('quartz', () => {
@@ -41,6 +48,8 @@ export const useQuartzStore = defineStore('quartz', () => {
   const settings = shallowRef<QuartzState | null>(null);
   /** Pulses of the current measurement, ordered by sequence. */
   const pulses = shallowRef<DspQuartzPulse[]>([]);
+  /** The previous measurement's pulses (a repeat run that just ended). */
+  const previousPulses = shallowRef<DspQuartzPulse[]>([]);
   /** Bumped on every change of {@link pulses}. */
   const pulseVersion = ref(0);
   /** This store holds its subscription claim. */
@@ -51,11 +60,38 @@ export const useQuartzStore = defineStore('quartz', () => {
     () => settings.value?.mode ?? quartz.value?.mode ?? null,
   );
 
+  /** Run mode in effect (settings first, snapshot as fallback). */
+  const runMode = computed<QuartzRunMode>(
+    () => settings.value?.runMode ?? quartz.value?.runMode ?? 'single',
+  );
+
+  /**
+   * Pulses to plot: the current measurement's once it has
+   * {@link MIN_DISPLAY_PULSES}, else the previous measurement's.
+   */
+  const displayPulses = computed<DspQuartzPulse[]>(() => {
+    /* Read pulseVersion first: pulses is mutated in place. */
+    const n = pulseVersion.value >= 0 ? pulses.value.length : 0;
+    return n >= MIN_DISPLAY_PULSES || previousPulses.value.length === 0
+      ? pulses.value
+      : previousPulses.value;
+  });
+
   let measurementId: number | null = null;
 
-  /** Drops the pulse history and adopts `id` as the current measurement. */
-  function resetPulses(id: number | null): void {
+  /**
+   * Adopts `id` as the current measurement with an empty pulse list.
+   * @param id New measurement id (null: none).
+   * @param keepPrevious Keep the finished measurement's pulses for display
+   *        (a new measurement of the same session); false drops everything.
+   */
+  function resetPulses(id: number | null, keepPrevious = false): void {
     measurementId = id;
+    if (keepPrevious && pulses.value.length >= MIN_DISPLAY_PULSES) {
+      previousPulses.value = pulses.value;
+    } else if (!keepPrevious) {
+      previousPulses.value = [];
+    }
     pulses.value = [];
     pulseVersion.value++;
   }
@@ -66,7 +102,7 @@ export const useQuartzStore = defineStore('quartz', () => {
    */
   function ingestQuartz(q: DspQuartz): void {
     quartz.value = q;
-    if (measurementId !== q.measurementId) resetPulses(q.measurementId);
+    if (measurementId !== q.measurementId) resetPulses(q.measurementId, measurementId !== null);
   }
 
   /**
@@ -74,7 +110,7 @@ export const useQuartzStore = defineStore('quartz', () => {
    * @param p Pulse.
    */
   function ingestPulse(p: DspQuartzPulse): void {
-    if (measurementId !== p.measurementId) resetPulses(p.measurementId);
+    if (measurementId !== p.measurementId) resetPulses(p.measurementId, measurementId !== null);
     const arr = pulses.value;
     const last = arr[arr.length - 1];
     if (last && p.sequence <= last.sequence) return;
@@ -136,11 +172,32 @@ export const useQuartzStore = defineStore('quartz', () => {
   }
 
   /**
+   * Sets the motor run mode (what happens at the gate).
+   * @param m 'repeat' (free-running), 'continuous' or 'single'.
+   */
+  function setRunMode(m: QuartzRunMode): Promise<boolean> {
+    return patch({ runMode: m });
+  }
+
+  /**
    * Sets the fork frequency.
    * @param hz One of 300, 341.333, 360, 480, 720.
    */
   function setForkHz(hz: number): Promise<boolean> {
     return patch({ forkHz: hz });
+  }
+
+  /**
+   * Reads one snapshot (`getQuartz`), for views that show quartz state
+   * without holding the quartz subscription (the DSP page).
+   */
+  async function refresh(): Promise<void> {
+    if (!connection.features.quartz || !connection.isConnected) return;
+    try {
+      ingestQuartz(await connection.requireTransport().request('getQuartz'));
+    } catch {
+      /* transient (busy link, disconnect): the next refresh retries */
+    }
   }
 
   /** Starts a new measurement in the active mode (`quartzRestart`). */
@@ -204,6 +261,9 @@ export const useQuartzStore = defineStore('quartz', () => {
     quartz,
     settings,
     pulses,
+    previousPulses,
+    displayPulses,
+    runMode,
     pulseVersion,
     claimed,
     mode,
@@ -214,7 +274,9 @@ export const useQuartzStore = defineStore('quartz', () => {
     patch,
     setMode,
     setGate,
+    setRunMode,
     setForkHz,
+    refresh,
     restart,
     begin,
     end,

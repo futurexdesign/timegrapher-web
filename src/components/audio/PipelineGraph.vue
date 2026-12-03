@@ -7,14 +7,18 @@
  * filled, disabled ones outlined and dimmed; under master bypass the process
  * chain is drawn dashed. A bypass switch sits on the chain. Nodes are
  * focusable buttons; activating one emits `select` (the view scrolls to the
- * block's card). The SVG scales with its viewBox and wraps the chain into bands
+ * block's card). On quartz builds the app adds a "Motor filter" node in front
+ * of Quartz (withMotorFilter): the firmware reports that front end in
+ * `getQuartz.filter`, not in `caps.pipeline`; it is drawn on while the quartz
+ * engine runs it (motor mode), and it and Quartz select the front-end card. The SVG scales with its viewBox and wraps the chain into bands
  * at phone width, so the page never scrolls horizontally.
  */
 import { computed } from 'vue';
 import { useDisplay } from 'vuetify';
 import { useConnectionStore } from '@/stores/connection';
 import { useDspStateStore } from '@/stores/dspState';
-import { blockMeta, pipelineForDevice } from '@/utils/dspMeta';
+import { useQuartzStore } from '@/stores/quartz';
+import { blockMeta, pipelineForDevice, withMotorFilter } from '@/utils/dspMeta';
 import { layoutPipeline, type LayoutNode } from '@/utils/pipelineLayout';
 
 const emit = defineEmits<{
@@ -24,6 +28,7 @@ const emit = defineEmits<{
 
 const connection = useConnectionStore();
 const dsp = useDspStateStore();
+const quartz = useQuartzStore();
 const display = useDisplay();
 
 /** Short labels that fit a node; the full title goes into the tooltip / aria-label. */
@@ -32,6 +37,7 @@ const SHORT: Record<string, string> = {
   pcm24: 'PCM24',
   usb: 'USB',
   quartz: 'Quartz',
+  motorFilter: 'Motor filter',
   notch: 'Notch',
   filterBank: 'Filter',
   firBank: 'FIR',
@@ -49,16 +55,24 @@ const SHORT: Record<string, string> = {
 };
 
 /** Pipeline nodes: device graph or fallback, without blocks the device lacks. */
-const pipeline = computed(() =>
-  pipelineForDevice(connection.caps?.blocks ?? [], connection.caps?.pipeline),
-);
+const pipeline = computed(() => {
+  const nodes = pipelineForDevice(connection.caps?.blocks ?? [], connection.caps?.pipeline);
+  return connection.features.quartz ? withMotorFilter(nodes) : nodes;
+});
 
 const layout = computed(() =>
   layoutPipeline(pipeline.value, { columnsPerBand: display.xs.value ? 4 : 10 }),
 );
 
 const isBlock = (key: string): boolean => blockMeta(key) !== undefined;
-const titleOf = (key: string): string => blockMeta(key)?.title ?? SHORT[key] ?? key;
+/** Quartz nodes that open the motor front-end card. */
+const isQuartzNode = (key: string): boolean => key === 'motorFilter' || key === 'quartz';
+const QUARTZ_TITLE: Record<string, string> = {
+  motorFilter: 'Quartz motor front end (high-pass, low-pass, notch, pulse gate)',
+  quartz: 'Quartz timing engine',
+};
+const titleOf = (key: string): string =>
+  blockMeta(key)?.title ?? QUARTZ_TITLE[key] ?? SHORT[key] ?? key;
 const shortOf = (key: string): string => SHORT[key] ?? titleOf(key);
 
 function enabledOf(n: LayoutNode): boolean {
@@ -66,7 +80,11 @@ function enabledOf(n: LayoutNode): boolean {
 }
 
 function nodeClass(n: LayoutNode): Record<string, boolean> {
-  const block = isBlock(n.key);
+  if (n.key === 'motorFilter') {
+    const on = quartz.quartz?.filter.on === true;
+    return { node: true, block: true, on, off: !on, bypassed: false };
+  }
+  const block = isBlock(n.key) || isQuartzNode(n.key);
   return {
     node: true,
     block,
@@ -88,12 +106,17 @@ function edgeClass(to: string): Record<string, boolean> {
 }
 
 function ariaFor(n: LayoutNode): string {
+  if (n.key === 'motorFilter') {
+    return `${titleOf(n.key)}: ${quartz.quartz?.filter.on ? 'active' : 'inactive'}. Show settings.`;
+  }
+  if (isQuartzNode(n.key)) return `${titleOf(n.key)}. Show the motor front end.`;
   if (!isBlock(n.key)) return `${titleOf(n.key)} (fixed node)`;
   return `${titleOf(n.key)}: ${enabledOf(n) ? 'enabled' : 'disabled'}. Show settings.`;
 }
 
 function activate(n: LayoutNode): void {
-  if (isBlock(n.key)) emit('select', n.key);
+  if (isQuartzNode(n.key)) emit('select', 'motorFilter');
+  else if (isBlock(n.key)) emit('select', n.key);
 }
 
 function toggleBypass(): void {

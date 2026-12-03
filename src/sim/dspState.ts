@@ -22,7 +22,12 @@ import type {
   QuartzState,
 } from '@/protocol/types';
 import { DeviceError } from '@/transport/Transport';
-import { parseQuartzMode, parseTsMethod, type QuartzParamResult } from './models/quartz';
+import {
+  parseQuartzMode,
+  parseRunMode,
+  parseTsMethod,
+  type QuartzParamResult,
+} from './models/quartz';
 
 /** Block keys in firmware enum order (`dsp_block_id_t`, bypass excluded). */
 export const BLOCK_ORDER: readonly DspBlockKey[] = [
@@ -96,6 +101,7 @@ const PARAM_SPECS: Readonly<Record<string, readonly ParamSpec[]>> = {
     { json: 'threshold', writable: true },
     { json: 'prerollMs', writable: true },
     { json: 'tailMs', writable: true },
+    { json: 'detectSource', writable: true },
   ],
   beatRate: [
     { json: 'liftAngle', writable: true },
@@ -105,6 +111,7 @@ const PARAM_SPECS: Readonly<Record<string, readonly ParamSpec[]>> = {
     { json: 'avgS', writable: true },
     { json: 'timingLandmark', writable: true },
     { json: 'settleS', writable: true },
+    { json: 'knockRatio', writable: true },
   ],
   softGate: [
     { json: 'floorDb', writable: true },
@@ -170,8 +177,16 @@ export class DspStateStore {
     gain: { db: 0 },
     filterBank: { preset: 0 },
     firBank: { preset: 0 },
-    eventDetect: { threshold: 6, prerollMs: 25, tailMs: 25 },
-    beatRate: { liftAngle: 51, vph: 0, windowS: 6, avgS: 10, timingLandmark: 1, settleS: 0 },
+    eventDetect: { threshold: 6, prerollMs: 25, tailMs: 25, detectSource: 0 },
+    beatRate: {
+      liftAngle: 51,
+      vph: 0,
+      windowS: 6,
+      avgS: 10,
+      timingLandmark: 1,
+      settleS: 0,
+      knockRatio: 2.3,
+    },
     softGate: { floorDb: -12, attackMs: 1, releaseMs: 40 },
     notch: { hz: 60 },
     agc: { target: 0.35, tauS: 1.5 },
@@ -227,6 +242,7 @@ export class DspStateStore {
           threshold: p('eventDetect', 'threshold'),
           prerollMs: p('eventDetect', 'prerollMs'),
           tailMs: p('eventDetect', 'tailMs'),
+          detectSource: this.param('eventDetect', 'detectSource') === 1 ? 1 : 0,
         },
       },
       beatRate: {
@@ -239,6 +255,7 @@ export class DspStateStore {
           avgS: p('beatRate', 'avgS'),
           timingLandmark: this.param('beatRate', 'timingLandmark') === 1 ? 1 : 0,
           settleS: p('beatRate', 'settleS'),
+          knockRatio: p('beatRate', 'knockRatio'),
         },
       },
       noiseFloor: { enabled: this.en.noiseFloor, params: {} },
@@ -361,6 +378,14 @@ export class DspStateStore {
         if (!inRange(1, 200)) return false;
         t.tailMs = v;
         return true;
+      case 'eventDetect.detectSource':
+        if (v !== 0 && v !== 1) return false;
+        t.detectSource = v;
+        return true;
+      case 'beatRate.knockRatio':
+        if (v !== 0 && !inRange(1.2, 20)) return false;
+        t.knockRatio = v;
+        return true;
       case 'beatRate.liftAngle':
         if (!inRange(10, 90)) return false;
         t.liftAngle = v;
@@ -445,8 +470,15 @@ export class DspStateStore {
       ts = parseTsMethod(obj.tsMethod);
       if (ts === null) throw badParam('quartz.tsMethod must be threshold or xcorr');
     }
+    const BAD_RUN = 'quartz.runMode must be single, repeat or continuous';
+    const hasRun = obj.runMode !== undefined;
+    let run: 0 | 1 | 2 | null = null;
+    if (hasRun) {
+      run = parseRunMode(obj.runMode);
+      if (run === null) throw badParam(BAD_RUN);
+    }
     const supported = this.quartz.supported;
-    if (!supported && (hasTs || (hasMode && mode !== 'mechanical'))) {
+    if (!supported && (hasTs || hasRun || (hasMode && mode !== 'mechanical'))) {
       throw badParam(QUARTZ_UNSUPPORTED);
     }
     const numeric: readonly { json: string; api: string; range: string }[] = [
@@ -457,6 +489,10 @@ export class DspStateStore {
         range: 'quartz.forkHz must be 300, 341.33, 360, 480 or 720',
       },
       { json: 'kSigma', api: 'kSigma', range: 'quartz.kSigma must be 4..20' },
+      { json: 'lpfHz', api: 'lpfHz', range: 'quartz.lpfHz must be 0 or 4000..16800' },
+      { json: 'notchHz', api: 'notchHz', range: 'quartz.notchHz must be 0 or 450..21600' },
+      { json: 'notchQ', api: 'notchQ', range: 'quartz.notchQ must be 5..50' },
+      { json: 'pulseGate', api: 'pulseGate', range: 'quartz.pulseGate must be 0 or 0.05..0.9' },
     ];
     for (const n of numeric) {
       const v = obj[n.json];
@@ -466,6 +502,9 @@ export class DspStateStore {
     }
     if (hasTs && ts !== null && this.quartz.setParam('tsMethod', ts) !== 'ok') {
       throw badParam('quartz.tsMethod must be threshold or xcorr');
+    }
+    if (hasRun && run !== null && this.quartz.setParam('runMode', run) !== 'ok') {
+      throw badParam(BAD_RUN);
     }
     if (hasMode && mode !== null) {
       if (!supported && mode !== 'mechanical') throw badParam(QUARTZ_UNSUPPORTED);

@@ -5,7 +5,7 @@
  * every block card from this table; the device's `caps.pipeline` (group) and
  * `caps.blocks` (presence) take precedence when available.
  */
-import type { DspBlockKey, PipelineNode } from '@/protocol/types';
+import type { DspBlockKey, DspStatePatch, PipelineNode } from '@/protocol/types';
 
 /** How a parameter is edited. */
 export type ParamKind = 'slider' | 'select' | 'combo' | 'switch' | 'readonly';
@@ -379,6 +379,21 @@ export const BLOCK_META: Record<DspBlockKey, BlockMeta> = {
         readOnly: false,
         help: 'Audio kept after the event.',
       },
+      {
+        key: 'detectSource',
+        label: 'Detect on',
+        unit: '',
+        kind: 'select',
+        min: 0,
+        max: 1,
+        options: [
+          { value: 0, title: 'Raw signal' },
+          { value: 1, title: '1.5 kHz envelope' },
+        ],
+        default: 0,
+        readOnly: false,
+        help: "What opens a tick event. The 1.5 kHz envelope ignores mains hum and rumble but reacts seconds later when the watch is lifted; for hum, prefer the detection filter's mains notch. Changing it drops the event in progress.",
+      },
     ],
   },
   eventLog: {
@@ -469,6 +484,23 @@ export const BLOCK_META: Record<DspBlockKey, BlockMeta> = {
         default: 0,
         readOnly: false,
         help: 'After a cut, the first seconds of the new stretch are kept out of the rolling averages. Instant values are not affected.',
+      },
+      {
+        key: 'knockRatio',
+        label: 'Knock gate',
+        unit: '\u00D7',
+        kind: 'combo',
+        min: 1.2,
+        max: 20,
+        options: [
+          { value: 0, title: 'Off' },
+          { value: 2.3, title: '2.3 (default)' },
+          { value: 3, title: '3' },
+          { value: 5, title: '5' },
+        ],
+        default: 2.3,
+        readOnly: false,
+        help: 'Refuses an event louder than this multiple of the recent ticks (a knock or handling thump, not a tick); 0 = off, else 1.2..20. Changing it forgets the history.',
       },
       {
         key: 'calPpm',
@@ -600,8 +632,116 @@ export function validateParam(p: ParamMeta, v: number): string | null {
     if (!Number.isInteger(v)) return 'Whole number only';
     return v === 0 || (v >= 3600 && v <= 72000) ? null : 'Use 0 (auto) or 3600..72000';
   }
+  if (p.key === 'knockRatio') {
+    return v === 0 || (v >= 1.2 && v <= 20) ? null : 'Use 0 (off) or 1.2..20';
+  }
   if ((p.min !== undefined && v < p.min) || (p.max !== undefined && v > p.max)) {
     return `Must be ${p.min ?? '-inf'}..${p.max ?? 'inf'}`;
   }
   return null;
+}
+
+/** One DSP preset: a whole-state patch applied in one `patchState`. */
+export interface DspPreset {
+  /** Stable id. */
+  id: 'analysisOnly' | 'timingSoak' | 'processOff';
+  /** Button label. */
+  label: string;
+  /** What it does. */
+  help: string;
+  /**
+   * The patch for the blocks the device offers.
+   * @param blocks `caps.blocks`.
+   */
+  patch(blocks: readonly string[]): DspStatePatch;
+}
+
+/** Keeps only the blocks the device offers. */
+function only(
+  blocks: readonly string[],
+  entries: Record<string, { enabled: boolean }>,
+): DspStatePatch['blocks'] {
+  const out: Record<string, { enabled: boolean }> = {};
+  for (const [k, v] of Object.entries(entries)) if (blocks.includes(k)) out[k] = v;
+  return out;
+}
+
+/** The example app's DSP presets (docs/hid/example.html, "DSP state"). */
+export const DSP_PRESETS: readonly DspPreset[] = [
+  {
+    id: 'analysisOnly',
+    label: 'Analysis only',
+    help: 'Bypass on; timing analysis and the limiter on; spectrum and every other process block off.',
+    patch: (blocks) => ({
+      bypass: true,
+      blocks: only(blocks, {
+        levelMeter: { enabled: true },
+        noiseFloor: { enabled: true },
+        eventDetect: { enabled: true },
+        beatRate: { enabled: true },
+        eventLog: { enabled: true },
+        spectrum: { enabled: false },
+        gain: { enabled: false },
+        limiter: { enabled: true },
+        filterBank: { enabled: false },
+        firBank: { enabled: false },
+        softGate: { enabled: false },
+        notch: { enabled: false },
+        agc: { enabled: false },
+      }),
+    }),
+  },
+  {
+    id: 'timingSoak',
+    label: 'Timing soak',
+    help: 'Bypass on; the heavy process blocks and the spectrum FFT off, for long timing runs.',
+    patch: (blocks) => ({
+      bypass: true,
+      blocks: only(blocks, {
+        spectrum: { enabled: false },
+        softGate: { enabled: false },
+        agc: { enabled: false },
+        firBank: { enabled: false },
+        filterBank: { enabled: false },
+        notch: { enabled: false },
+        gain: { enabled: false },
+      }),
+    }),
+  },
+  {
+    id: 'processOff',
+    label: 'All process off',
+    help: 'Bypass on; every process block and the spectrum off.',
+    patch: (blocks) => {
+      const entries: Record<string, { enabled: boolean }> = { spectrum: { enabled: false } };
+      for (const m of Object.values(BLOCK_META)) {
+        if (m.group === 'process') entries[m.key] = { enabled: false };
+      }
+      return { bypass: true, blocks: only(blocks, entries) };
+    },
+  },
+];
+
+/**
+ * Adds the quartz engine's motor front end to a pipeline as a node of its
+ * own. The firmware reports it in `getQuartz.filter`, not in `caps.pipeline`
+ * (one more node would not fit the longest `hello` reply), so the app draws
+ * it: `input` -> `motorFilter` -> `quartz`.
+ * @param nodes Pipeline nodes.
+ * @returns The nodes, with `motorFilter` when there is a `quartz` node.
+ */
+export function withMotorFilter(nodes: PipelineNode[]): PipelineNode[] {
+  if (!nodes.some((n) => n.key === 'quartz') || nodes.some((n) => n.key === 'motorFilter')) {
+    return nodes;
+  }
+  const out: PipelineNode[] = [];
+  for (const n of nodes) {
+    if (n.key === 'quartz') {
+      out.push({ key: 'motorFilter', group: 'quartz', order: 0, inputs: ['input'] });
+      out.push({ ...n, order: n.order + 1, inputs: [...n.inputs, 'motorFilter'] });
+    } else {
+      out.push(n);
+    }
+  }
+  return out;
 }

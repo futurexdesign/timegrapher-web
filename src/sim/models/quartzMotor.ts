@@ -309,6 +309,8 @@ export class MotorModel {
       clipped: this.clipped,
       clippedPulses: this.clippedPulses,
       extraPulses: this.extraPulses,
+      gatedPulses: 0,
+      secondLobe: false,
       noiseSigma,
       threshold: noiseSigma * kSigma,
       peakSnr,

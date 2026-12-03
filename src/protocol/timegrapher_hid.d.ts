@@ -228,18 +228,76 @@ export interface QuartzState {
    */
   forkHz: number;
   /**
-   * Motor timestamp method. Default 'threshold'. patchState also accepts
-   * 0 (threshold) / 1 (xcorr).
+   * Motor timestamp method in effect. Default 'xcorr' at 24 kHz or with the
+   * LP8 on (lpfHz > 0), 'threshold' at 48 kHz with lpfHz 0. Writing the
+   * method in effect is a no-op. patchState also accepts 0 (threshold) /
+   * 1 (xcorr).
    */
   tsMethod: QuartzTsMethod;
   /** Motor detection threshold in noise sigmas, 4..20. Default 8. */
   kSigma: number;
+  /** Motor front-end LP8 corner in effect (Hz); 0 = off. 0 or
+   * 4000..0.35·sourceHz; default 15000 at 48 kHz, 0 at 24 kHz. */
+  lpfHz: number;
+  /** Motor front-end notch centre in effect (Hz); 0 = off (default). 0 or
+   * 450..0.45·sourceHz. */
+  notchHz: number;
+  /** Motor notch Q, 5..50. Default 20. */
+  notchQ: number;
+  /** Motor pulse gate: drop pulses below this fraction of the typical
+   * peak; 0 = off, else 0.05..0.9. Default 0.25. */
+  pulseGate: number;
+  /** What a motor measurement does at its gate. Default 'repeat'. */
+  runMode: QuartzRunMode;
+}
+
+/** 'single': freeze at the gate; 'repeat': keep the result as `last` and
+ * start the next measurement; 'continuous': ignore the gate. */
+export type QuartzRunMode = 'single' | 'repeat' | 'continuous';
+
+/** `getQuartz.last`: the last complete motor measurement (repeat). */
+export interface QuartzLastResult {
+  measurementId: number;
+  /** Its length (s). */
+  elapsedS: number;
+  /** Rate with inhibition, calibrated (s/d). */
+  rateSDay: number;
+  /** Rate without inhibition, calibrated (s/d). */
+  rateWithoutSDay: number;
+  rateValid: boolean;
+  inhibition: QuartzInhibitionStatus;
+  /** Inhibition period (s); 0 = none found. */
+  inhibitionPeriodS: number;
+  pulses: number;
+  /** Correction it was frozen with (ppm). */
+  calPpm: number;
+  /** Why it ended (display only). */
+  reason: string;
+}
+
+/** `getQuartz.filter`: the motor front-end filter (quartz pickup filter spec). */
+export interface QuartzMotorFilter {
+  /** Running: true in motor mode while the engine measures, false in every
+   * other mode (mechanical included). */
+  on: boolean;
+  /** High-pass corner (Hz), always 400. */
+  hpHz: number;
+  /** LP8 corner in effect (Hz); 0 = off. */
+  lpfHz: number;
+  /** Notch centre in effect (Hz); 0 = off. */
+  notchHz: number;
+  /** Notch Q. */
+  notchQ: number;
 }
 
 /** Partial update of {@link QuartzState} (patchState). */
-export type QuartzStatePatch = Partial<Omit<QuartzState, 'tsMethod'>> & {
+export type QuartzStatePatch = Partial<
+  Omit<QuartzState, 'tsMethod' | 'runMode'>
+> & {
   /** 'threshold' | 'xcorr', or 0 / 1. */
   tsMethod?: QuartzTsMethod | 0 | 1;
+  /** 'single' | 'repeat' | 'continuous', or 0 / 1 / 2. */
+  runMode?: QuartzRunMode | 0 | 1 | 2;
 };
 
 /** Full DSP snapshot from getState / patchState result. */
@@ -721,6 +779,11 @@ export interface DspQuartzMotor {
   clippedPulses: number;
   /** Detection / correction bursts logged (fault indication). */
   extraPulses: number;
+  /** Detected pulses the pulse gate dropped as interference. */
+  gatedPulses: number;
+  /** Pulses are timed on their second lobe (chosen per measurement from
+   * the pulse shape). */
+  secondLobe: boolean;
   /** Noise sigma after the 400 Hz high-pass (ADC codes); 0 until calibrated. */
   noiseSigma: number;
   /** Detection threshold, kSigma × noiseSigma (ADC codes). */
@@ -824,6 +887,18 @@ export interface DspQuartz {
   tsMethod: QuartzTsMethod;
   /** Motor detection threshold in effect (noise sigmas). */
   kSigma: number;
+  /** Motor front-end filter: 400 Hz HP4, then LP8 and notch when non-zero. */
+  filter: QuartzMotorFilter;
+  /** Motor pulse gate in effect (0 = off). */
+  pulseGate: number;
+  /** Motor run mode in effect. */
+  runMode: QuartzRunMode;
+  /** Motor measurements completed by 'repeat' since the results were reset
+   * (mode, setting or explicit restart). */
+  completedRuns: number;
+  /** Where `rateSDay` / `rateValid` come from: 'last' (repeat, once a
+   * measurement completed) or 'current'. */
+  headline: 'last' | 'current';
   /** Sample-loss restarts since the mode was selected. */
   sampleLossRestarts: number;
   /**
@@ -849,6 +924,8 @@ export interface DspQuartz {
   lcd: DspQuartzLcd | null;
   /** Tuning-fork detail, or null outside fork mode. */
   fork: DspQuartzFork | null;
+  /** The last complete motor measurement (repeat), else null. */
+  last: QuartzLastResult | null;
 }
 
 /** One motor pulse (getQuartzPulses element, `quartzPulse` notify). */

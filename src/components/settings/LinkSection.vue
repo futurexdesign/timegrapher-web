@@ -5,7 +5,9 @@
  * and counters (`getLink`). Polled at 1 Hz only while this component is
  * mounted (the panel is expanded) and the browser tab is visible.
  */
-import { computed, onBeforeUnmount, onMounted } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { useBleDiagnostics } from '@/composables/useBleDiagnostics';
+import type { BleWriteMode } from '@/transport/WebBleTransport';
 import { useConnectionStore } from '@/stores/connection';
 import { useDiagnosticsStore } from '@/stores/diagnostics';
 
@@ -44,6 +46,28 @@ function reasonText(reason: number): string {
   const hex = `0x${reason.toString(16).padStart(2, '0')}`;
   const name = DISCONNECT_REASONS[reason];
   return name ? `${hex} (${name})` : hex;
+}
+
+/* Bluetooth diagnostics (the example app's "BLE probe" panel). */
+const diag = useBleDiagnostics();
+const WRITE_MODES: { value: BleWriteMode; title: string }[] = [
+  { value: 'withResponse', title: 'With response (default)' },
+  { value: 'withoutResponse', title: 'Without response' },
+];
+const reportText = computed(() =>
+  Object.keys(diag.report.value).length
+    ? JSON.stringify(diag.report.value, null, 2)
+    : 'No report yet.',
+);
+const copied = ref(false);
+async function copyReport(): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(reportText.value);
+    copied.value = true;
+    setTimeout(() => (copied.value = false), 1500);
+  } catch {
+    /* clipboard blocked: the report stays selectable */
+  }
 }
 
 const ownerText = computed(() => {
@@ -181,5 +205,69 @@ onBeforeUnmount(() => {
     <div v-else-if="l" class="text-caption text-medium-emphasis mt-2">
       This build has no Bluetooth.
     </div>
+
+    <v-divider class="my-4" />
+    <div class="text-subtitle-2 mb-2">Bluetooth diagnostics</div>
+    <div class="d-flex flex-wrap align-center ga-3 mb-2">
+      <v-select
+        :model-value="connection.bleWriteMode"
+        :items="WRITE_MODES"
+        label="Bluetooth write mode"
+        density="compact"
+        variant="outlined"
+        hide-details
+        style="max-width: 260px"
+        data-testid="ble-write-mode"
+        @update:model-value="(v: BleWriteMode) => connection.setBleWriteMode(v)"
+      />
+      <span class="text-caption text-medium-emphasis">
+        Used for the next Bluetooth connection<template v-if="connection.sessionBleWriteMode">
+          (this session: {{ connection.sessionBleWriteMode }})</template
+        >.
+      </span>
+    </div>
+    <div class="d-flex flex-wrap ga-2 mb-2">
+      <v-btn
+        size="small"
+        variant="tonal"
+        :disabled="diag.status.value !== null"
+        data-testid="ble-probe"
+        @click="diag.probe()"
+      >
+        Run probe
+      </v-btn>
+      <v-btn
+        size="small"
+        variant="tonal"
+        :disabled="diag.status.value !== null || !connection.isConnected"
+        data-testid="ble-throughput"
+        @click="diag.throughput()"
+      >
+        Run throughput test
+      </v-btn>
+      <v-btn size="small" variant="text" data-testid="ble-copy" @click="copyReport">
+        {{ copied ? 'Copied' : 'Copy report' }}
+      </v-btn>
+      <span v-if="diag.status.value" class="text-caption align-self-center">
+        {{ diag.status.value }}
+      </span>
+    </div>
+    <div class="text-caption text-medium-emphasis mb-1">
+      The probe reports what this browser offers and what the link reports. The throughput test
+      sends 100 pings, then subscribes at the highest rates the link allows for 10 s and counts what
+      arrives (works on any link; meant for Bluetooth).
+    </div>
+    <pre class="report" data-testid="ble-report">{{ reportText }}</pre>
   </div>
 </template>
+
+<style scoped>
+.report {
+  max-height: 320px;
+  overflow: auto;
+  font-size: 0.75rem;
+  background: rgba(var(--v-theme-on-surface), 0.04);
+  padding: 0.5rem;
+  border-radius: 4px;
+}
+</style>

@@ -12,7 +12,9 @@
 import type {
   DspQuartz,
   DspQuartzPulse,
+  QuartzLastResult,
   QuartzMode,
+  QuartzRunMode,
   QuartzState,
   QuartzStateName,
   QuartzTsMethod,
@@ -31,7 +33,19 @@ import {
 export type QuartzParamResult = 'ok' | 'outOfRange' | 'unknownName';
 
 /** Parameter names accepted by {@link QuartzEngine.setParam}. */
-export type QuartzParamName = 'gate' | 'forkHz' | 'tsMethod' | 'kSigma';
+export type QuartzParamName =
+  | 'gate'
+  | 'forkHz'
+  | 'tsMethod'
+  | 'kSigma'
+  | 'runMode'
+  | 'lpfHz'
+  | 'notchHz'
+  | 'notchQ'
+  | 'pulseGate';
+
+/** Run modes by their numeric parameter value (firmware `dsp_quartz_run_mode_t`). */
+const RUN_MODES: readonly QuartzRunMode[] = ['single', 'repeat', 'continuous'];
 
 /** Quartz engine: settings, measurement lifecycle and snapshots. */
 export class QuartzEngine {
@@ -45,8 +59,16 @@ export class QuartzEngine {
   private mode: QuartzMode = 'mechanical';
   private gateS = 0;
   private forkHz = 360;
-  private ts: QuartzTsMethod = 'threshold';
+  private ts: QuartzTsMethod = 'xcorr';
   private kSigma = 8;
+  private runMode: QuartzRunMode = 'repeat';
+  private lpfHz = 15000;
+  private notchHz = 0;
+  private notchQ = 20;
+  private pulseGate = 0.25;
+  /** Last complete motor measurement (repeat run mode). */
+  private last: QuartzLastResult | null = null;
+  private completedRuns = 0;
 
   private measurementId = 0;
   private sampleLossRestarts = 0;
@@ -79,6 +101,11 @@ export class QuartzEngine {
       forkHz: this.forkHz,
       tsMethod: this.ts,
       kSigma: this.kSigma,
+      lpfHz: this.lpfHz,
+      notchHz: this.notchHz,
+      notchQ: this.notchQ,
+      pulseGate: this.pulseGate,
+      runMode: this.runMode,
     };
   }
 
@@ -154,6 +181,48 @@ export class QuartzEngine {
         }
         return 'ok';
       }
+      case 'runMode': {
+        const rm = Number.isInteger(value) ? RUN_MODES[value] : undefined;
+        if (rm === undefined) return 'outOfRange';
+        if (rm !== this.runMode) {
+          this.runMode = rm;
+          if (this.mode === 'motor') this.restartMeasurement();
+        }
+        return 'ok';
+      }
+      case 'lpfHz':
+        return this.setMotorFilter(
+          finite && (value === 0 || (value >= 4000 && value <= 16800)),
+          () => {
+            if (value === this.lpfHz) return false;
+            this.lpfHz = value;
+            return true;
+          },
+        );
+      case 'notchHz':
+        return this.setMotorFilter(
+          finite && (value === 0 || (value >= 450 && value <= 21600)),
+          () => {
+            if (value === this.notchHz) return false;
+            this.notchHz = value;
+            return true;
+          },
+        );
+      case 'notchQ':
+        return this.setMotorFilter(finite && value >= 5 && value <= 50, () => {
+          if (value === this.notchQ) return false;
+          this.notchQ = value;
+          return true;
+        });
+      case 'pulseGate':
+        return this.setMotorFilter(
+          finite && (value === 0 || (value >= 0.05 && value <= 0.9)),
+          () => {
+            if (value === this.pulseGate) return false;
+            this.pulseGate = value;
+            return true;
+          },
+        );
       default:
         return 'unknownName';
     }
@@ -174,11 +243,11 @@ export class QuartzEngine {
     this.restartMeasurement();
   }
 
-  /** Records a capture sample-loss event (restarts a running measurement). */
+  /** Records a capture sample-loss event (restarts a running measurement; the last result stays). */
   noteSampleLoss(): void {
     if (this.done || this.mode === 'mechanical') return;
     this.sampleLossRestarts++;
-    this.restartMeasurement();
+    this.restartMeasurement(true);
   }
 
   /**
@@ -224,7 +293,9 @@ export class QuartzEngine {
     this.trueClock += dtS;
     this.boardClock += dtS * x;
     this.elapsed += dtS * x;
-    const timed = this.gateS > 0;
+    /* Continuous run mode ignores the gate: nothing ever freezes. */
+    const continuous = this.mode === 'motor' && this.runMode === 'continuous';
+    const timed = !continuous && this.gateS > 0;
     if (timed && this.elapsed > this.gateS) this.elapsed = this.gateS;
     switch (this.mode) {
       case 'motor':
@@ -247,12 +318,12 @@ export class QuartzEngine {
       default:
         break;
     }
-    if (this.mode === 'motor') {
+    if (this.mode === 'motor' && !continuous) {
       if (timed && this.elapsed >= this.gateS) {
         const a = this.analyseMotor(ctx);
-        this.freeze(a.valid ? 'gate reached' : 'gate reached before 3 pulses', ctx);
+        this.finishRun(a.valid ? 'gate reached' : 'gate reached before 3 pulses', ctx);
       } else if (!timed && this.analyseMotor(ctx).twoEventsDone) {
-        this.freeze('two inhibition events seen', ctx);
+        this.finishRun('two inhibition events seen', ctx);
       }
     }
   }
@@ -278,6 +349,18 @@ export class QuartzEngine {
       forkHz: this.forkHz,
       tsMethod: this.ts,
       kSigma: this.kSigma,
+      filter: {
+        on: this.mode === 'motor' && (ctx.analysis ?? 'on') === 'on',
+        hpHz: 400,
+        lpfHz: this.lpfHz,
+        notchHz: this.notchHz,
+        notchQ: this.notchQ,
+      },
+      pulseGate: this.pulseGate,
+      runMode: this.runMode,
+      completedRuns: this.completedRuns,
+      headline: 'current',
+      last: this.last,
       sampleLossRestarts: this.sampleLossRestarts,
       rateSDay: 0,
       rateValid: false,
@@ -315,6 +398,12 @@ export class QuartzEngine {
       out.reason = this.acquiringReason(out);
     }
     out.rateSDay = this.headline(out);
+    /* Repeat: the headline is the last complete result once there is one. */
+    if (this.mode === 'motor' && this.runMode === 'repeat' && this.last) {
+      out.headline = 'last';
+      out.rateSDay = this.last.rateSDay;
+      out.rateValid = this.last.rateValid;
+    }
     return out;
   }
 
@@ -343,15 +432,23 @@ export class QuartzEngine {
     return this.mode !== 'mechanical' && ctx.attached === this.mode ? this.source.signalPeak : 0;
   }
 
-  private restartMeasurement(): void {
+  /**
+   * @param keepLast Keep the last complete result (the repeat cycle's own
+   *        restart, and sample loss); every other trigger clears it.
+   */
+  private restartMeasurement(keepLast = false): void {
+    if (!keepLast) {
+      this.last = null;
+      this.completedRuns = 0;
+    }
     this.measurementId = (this.measurementId + 1) >>> 0;
     this.elapsed = 0;
-    this.boardClock = 0;
-    this.trueClock = 0;
+    /* The watch's own clocks run on across measurements (it does not restart
+     * with the measurement): pulses keep coming, only the origin moves. */
     this.done = false;
     this.doneReason = '';
     this.frozenCal = null;
-    this.motor.restart(0);
+    this.motor.restart(this.boardClock);
     this.lcd.restart();
     this.fork.restart();
   }
@@ -360,6 +457,38 @@ export class QuartzEngine {
     this.done = true;
     this.doneReason = reason;
     this.frozenCal = { ppm: ctx.calPpm, source: ctx.calSource };
+  }
+
+  /**
+   * The motor gate was reached: freeze; in repeat run mode keep the frozen
+   * result as `last` and start the next measurement (`finish_motor_run`).
+   */
+  private finishRun(reason: string, ctx: QuartzContext): void {
+    this.freeze(reason, ctx);
+    if (this.runMode !== 'repeat') return;
+    const q = this.snapshot(ctx);
+    const m = q.motor;
+    this.last = {
+      measurementId: q.measurementId,
+      elapsedS: q.elapsedS,
+      rateSDay: m?.rateWithSDay ?? 0,
+      rateWithoutSDay: m?.rateWithoutSDay ?? 0,
+      rateValid: m?.valid ?? false,
+      inhibition: m?.inhibition ?? 'none',
+      inhibitionPeriodS: m?.inhibitionPeriodValid ? m.inhibitionPeriodS : 0,
+      pulses: m?.pulses ?? 0,
+      calPpm: q.calPpm,
+      reason,
+    };
+    this.completedRuns++;
+    this.restartMeasurement(true);
+  }
+
+  /** Validates and applies a motor front-end setting; a change restarts motor. */
+  private setMotorFilter(valid: boolean, apply: () => boolean): QuartzParamResult {
+    if (!valid) return 'outOfRange';
+    if (apply() && this.mode === 'motor') this.restartMeasurement();
+    return 'ok';
   }
 
   private analyseMotor(ctx: QuartzContext, calPpm = ctx.calPpm): MotorAnalysis {
@@ -448,6 +577,20 @@ export function parseTsMethod(v: unknown): 0 | 1 | null {
     const n = v.toLowerCase();
     if (n === 'threshold') return 0;
     if (n === 'xcorr') return 1;
+  }
+  return null;
+}
+
+/**
+ * Parses a run-mode name or number.
+ * @param v `"single"` / `"repeat"` / `"continuous"` (any case) or `0` / `1` / `2`.
+ * @returns 0 / 1 / 2, or `null` when invalid.
+ */
+export function parseRunMode(v: unknown): 0 | 1 | 2 | null {
+  if (v === 0 || v === 1 || v === 2) return v;
+  if (typeof v === 'string') {
+    const i = RUN_MODES.indexOf(v.toLowerCase() as QuartzRunMode);
+    if (i >= 0) return i as 0 | 1 | 2;
   }
   return null;
 }

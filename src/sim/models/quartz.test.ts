@@ -49,9 +49,76 @@ describe('QuartzEngine settings', () => {
   });
 });
 
+describe('motor run modes', () => {
+  it('defaults to repeat: each gate becomes the last result and the next one starts', () => {
+    const e = engine();
+    expect(e.settings().runMode).toBe('repeat');
+    e.setMode('motor');
+    e.setParam('gate', 10);
+    const first = e.currentMeasurementId;
+    run(e, 35);
+    const q = e.snapshot(CTX);
+    expect(q.completedRuns).toBe(3);
+    expect(q.state).not.toBe('done');
+    expect(q.last?.elapsedS).toBe(10);
+    expect(q.last?.reason).toBe('gate reached');
+    expect(q.last?.measurementId).toBe(first + 2);
+    expect(e.currentMeasurementId).toBe(first + 3);
+    expect(q.headline).toBe('last');
+    expect(q.rateSDay).toBe(q.last?.rateSDay);
+    expect(q.rateValid).toBe(true);
+  });
+
+  it('repeat until two events keeps a corrected last result', () => {
+    const e = engine();
+    e.setMode('motor');
+    run(e, 200);
+    const q = e.snapshot(CTX);
+    expect(q.completedRuns).toBeGreaterThanOrEqual(1);
+    expect(q.last?.inhibition).toBe('corrected');
+    expect(q.last?.inhibitionPeriodS).toBeGreaterThan(55);
+  });
+
+  it('a setting change clears the last result; sample loss keeps it', () => {
+    const e = engine();
+    e.setMode('motor');
+    e.setParam('gate', 10);
+    run(e, 12);
+    expect(e.snapshot(CTX).last).not.toBeNull();
+    e.noteSampleLoss();
+    expect(e.snapshot(CTX).last).not.toBeNull();
+    e.setParam('kSigma', 9);
+    const q = e.snapshot(CTX);
+    expect(q.last).toBeNull();
+    expect(q.completedRuns).toBe(0);
+    expect(q.headline).toBe('current');
+  });
+
+  it('continuous ignores the gate', () => {
+    const e = engine();
+    e.setParam('runMode', 2);
+    e.setMode('motor');
+    e.setParam('gate', 10);
+    run(e, 30);
+    const q = e.snapshot(CTX);
+    expect(q.state).toBe('measuring');
+    expect(q.elapsedS).toBeGreaterThan(29);
+    expect(q.completedRuns).toBe(0);
+  });
+
+  it('validates the run mode', () => {
+    const e = engine();
+    expect(e.setParam('runMode', 3)).toBe('outOfRange');
+    expect(e.setParam('runMode', 0.5)).toBe('outOfRange');
+    expect(e.setParam('runMode', 2)).toBe('ok');
+    expect(e.settings().runMode).toBe('continuous');
+  });
+});
+
 describe('motor measurement', () => {
   it('progresses through the inhibition statuses and freezes with two events', () => {
     const e = engine();
+    e.setParam('runMode', 0); // single: freeze at the gate
     e.setMode('motor');
     const seen: string[] = [];
     for (let t = 0; t < 140; t += 0.25) {
@@ -81,6 +148,7 @@ describe('motor measurement', () => {
 
   it('a timed gate freezes at the gate and keeps the frozen calibration', () => {
     const e = engine();
+    e.setParam('runMode', 0); // single: freeze at the gate
     e.setMode('motor');
     e.setParam('gate', 30);
     run(e, 40);

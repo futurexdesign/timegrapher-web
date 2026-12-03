@@ -34,18 +34,29 @@ history (`#/`, `#/audio`, `#/timebase`, `#/settings`).
     in sixths of the window, so the slope reads the same at any point in a
     run. "All" spans the whole recording.
   - _Quartz_: headline rate (motor: with inhibition; LCD / fork: oscillator
-    rate), raw and uncalibrated rates, state and reason, motor inhibition, gate
-    selector, fork frequency, SNR / clipping hints and the motor pulse chart.
+    rate), raw and uncalibrated rates, state and reason, motor inhibition, run
+    mode and gate selectors with progress, fork frequency, SNR / clipping hints,
+    the motor pulse chart and a Details card (every field of the active mode
+    and the recent pulses). Motor mode runs free by default (`repeat`): like
+    the stand's OLED, the headline and inhibition show the last complete result
+    and change only when the next gate completes, while the progress bar and
+    the "this run" tile follow the running measurement.
 - **Audio Analysis / Filtering** (`/audio`). Live level meters (5 Hz), the DSP
   pipeline graph (SVG built from `caps.pipeline`, with a static fallback), an
-  optional spectrum-peaks chart, and block cards in two groups: analysis taps
-  and the filtering (process) chain. Blocks absent from `caps.blocks` are hidden.
+  optional spectrum-peaks chart, presets (analysis only, timing soak, all
+  process off) and block cards in two groups: analysis taps and the filtering
+  (process) chain. Blocks absent from `caps.blocks` are hidden. On quartz
+  builds the graph also shows the quartz motor front end (drawn by the app;
+  the firmware reports it in `getQuartz.filter`) and a card sets its low-pass,
+  notch, pulse gate, timestamp method and detection threshold.
 - **Timebase** (`/timebase`). Active sample-clock correction (set / save /
   clear), PC-assisted calibration against the host clock, GPS / PPS status with
   a sky view (needs `caps.gps`), and the calibration history chart with a
   collapsed table and the log-delta threshold (needs `caps.timebaseLog`).
 - **Settings** (`/settings`). Expansion panels: Device mode (needs
-  `caps.deviceMode`), Device info, Performance (`getTiming`), Faults and
+  `caps.deviceMode`), Device info, Performance (`getTiming`), Beat analysis,
+  Link (connection, control owner, BLE status and counters, plus Bluetooth
+  diagnostics: write mode, capability probe and throughput test), Faults and
   events, Advanced (subscription state, raw request console, developer-tools
   toggle), Appearance (light / dark / system) and the Simulator panel.
 

@@ -72,6 +72,27 @@ describe('dspState store', () => {
     expect(store.bypass).toBe(false);
   });
 
+  it('applyPatch sends a preset at once and drops a pending slider edit', async () => {
+    const { conn, store, request } = setup((p) => {
+      const s = baseState();
+      if (p.bypass !== undefined) s.bypass = p.bypass;
+      return Promise.resolve(s);
+    });
+    await conn.connect('virtual');
+    await store.load();
+    store.setParam('gain', 'db', 7); // debounced, not sent yet
+    expect(await store.applyPatch({ bypass: true, blocks: { gain: { enabled: false } } })).toBe(
+      true,
+    );
+    await vi.advanceTimersByTimeAsync(500);
+    const patches = request.mock.calls.filter((c) => c[0] === 'patchState');
+    expect(patches).toHaveLength(1);
+    expect(patches[0]?.[1]).toEqual({
+      patch: { bypass: true, blocks: { gain: { enabled: false } } },
+    });
+    expect(store.paramValue('gain', 'db')).toBe(0);
+  });
+
   it('rolls back and notifies on badParam', async () => {
     const { conn, store, snack } = setup(() =>
       Promise.reject(new DeviceError('badParam', 'patch rejected', 'patchState')),
