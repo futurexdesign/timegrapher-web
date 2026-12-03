@@ -31,7 +31,7 @@ function run(d: VirtualDevice, clock: ManualClock, seconds: number): void {
  */
 function setup(mode: QuartzMode, autoAttach?: boolean): { d: VirtualDevice; clock: ManualClock } {
   const clock = new ManualClock(1000);
-  const d = new VirtualDevice({ clock: clock.now, seed: 7, autoAttach });
+  const d = new VirtualDevice({ clock: clock.now, seed: 7, autoAttach, mode: 'standalone' });
   d.handle('start', {});
   d.handle('patchState', { patch: { quartz: { mode } } });
   return { d, clock };

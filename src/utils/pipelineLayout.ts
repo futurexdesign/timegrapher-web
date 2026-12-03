@@ -184,7 +184,7 @@ export function layoutPipeline(
   });
   const byKey = new Map(nodes.map((n) => [n.key, n]));
 
-  const ctx: RouteCtx = { perBand, gapX, margin, width, bandTop, bandBottom, bandGap };
+  const ctx: RouteCtx = { perBand, gapX, gapY, margin, width, bandTop, bandBottom, bandGap, nodes };
   const edges: LayoutEdge[] = [];
   for (const n of pipeline) {
     const to = byKey.get(n.key);
@@ -223,11 +223,13 @@ export function layoutPipeline(
 interface RouteCtx {
   perBand: number;
   gapX: number;
+  gapY: number;
   margin: number;
   width: number;
   bandTop: number[];
   bandBottom: number[];
   bandGap: number;
+  nodes: readonly LayoutNode[];
 }
 
 /** Orthogonal polyline path through points. */
@@ -242,7 +244,8 @@ function poly(pts: [number, number][]): string {
  *   cross-band taps (e.g. the pre-limiter level tap) run along the bottom
  *   lane and enter the target from below;
  * - other edges leave the source on the right, turn in the gap column left of
- *   the target and enter its left side;
+ *   the target and enter its left side. If a node blocks that path, go
+ *   through the channel above the source row first;
  * - cross-band edges go round the right margin and the channel above the
  *   target band, entering the top (row 0) or left gap column (other rows).
  */
@@ -289,7 +292,21 @@ function edgePath(a: LayoutNode, b: LayoutNode, c: RouteCtx): string {
   }
 
   if (sameBand && b.col > a.col) {
-    const xg = b.x - c.gapX / 2;
+    const blocked = c.nodes.some(
+      (n) => n.band === a.band && n.col > a.col && n.col < b.col && n.y < ay && ay < n.y + n.h,
+    );
+    if (blocked) {
+      const exitGapX = ax + c.gapX / 2;
+      const chanY = a.y - c.gapY / 2;
+      return poly([
+        [ax, ay],
+        [exitGapX, ay],
+        [exitGapX, chanY],
+        [leftGapX, chanY],
+        [leftGapX, bmy],
+        [b.x, bmy],
+      ]);
+    }
     return ay === bmy
       ? poly([
           [ax, ay],
@@ -297,8 +314,8 @@ function edgePath(a: LayoutNode, b: LayoutNode, c: RouteCtx): string {
         ])
       : poly([
           [ax, ay],
-          [xg, ay],
-          [xg, bmy],
+          [leftGapX, ay],
+          [leftGapX, bmy],
           [b.x, bmy],
         ]);
   }

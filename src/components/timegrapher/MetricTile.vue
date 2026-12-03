@@ -14,13 +14,19 @@ defineProps<{
   sub?: string;
   /** Dim the tile (value invalid). */
   muted?: boolean;
+  /** Grey and italic value: a provisional reading that may still change. */
+  provisional?: boolean;
 }>();
 </script>
 
 <template>
   <v-card variant="tonal" class="metric-tile pa-3 h-100">
     <div class="text-caption text-medium-emphasis">{{ label }}</div>
-    <div class="d-flex align-baseline ga-1" :class="{ 'text-disabled': muted }">
+    <div
+      class="d-flex align-baseline ga-1"
+      :class="{ 'text-disabled': muted || provisional, 'font-italic': provisional }"
+      :data-provisional="provisional ? 'true' : undefined"
+    >
       <span class="metric-value">{{ value }}</span>
       <span v-if="unit" class="text-body-2 text-medium-emphasis">{{ unit }}</span>
     </div>

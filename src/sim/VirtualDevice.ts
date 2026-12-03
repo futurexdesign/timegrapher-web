@@ -20,6 +20,7 @@
  * the sources are silent the choice is documented at the point it is made.
  */
 import type {
+  AnalysisState,
   DeviceMode,
   DeviceStatus,
   DeviceStreamState,
@@ -53,6 +54,7 @@ import type {
 import type { DspBlockKey } from '@/protocol/types';
 import { BEATS_PACKED_FORMAT } from '@/protocol/constants';
 import { DeviceError } from '@/transport/Transport';
+import { STATIC_PIPELINE } from '@/utils/dspMeta';
 import { performanceClock, type Clock } from './clock';
 import { BLOCK_ORDER, DspStateStore } from './dspState';
 import { DspModel, type SignalInput } from './models/dsp';
@@ -224,30 +226,7 @@ const RATE_CAPS = { metricsHzMax: 20, beatHzMax: 5, timingHzMax: 5, quartzHzMax:
 
 /** Fixed pipeline (mirror of `kNodes` in `dsp_blocks.cpp`). */
 function buildPipeline(quartz: boolean): PipelineNode[] {
-  const nodes: PipelineNode[] = [
-    { key: 'input', group: 'source', order: 0, inputs: [] },
-    { key: 'levelMeter', group: 'analysis', order: 0, inputs: ['input', 'limiter'] },
-    { key: 'matchedFilter', group: 'analysis', order: 1, inputs: ['input'] },
-    { key: 'spectrum', group: 'analysis', order: 2, inputs: ['input'] },
-    { key: 'noiseFloor', group: 'analysis', order: 3, inputs: ['input'] },
-    {
-      key: 'eventDetect',
-      group: 'analysis',
-      order: 4,
-      inputs: ['input', 'noiseFloor', 'matchedFilter'],
-    },
-    { key: 'eventLog', group: 'analysis', order: 5, inputs: ['eventDetect'] },
-    { key: 'beatRate', group: 'analysis', order: 6, inputs: ['eventDetect'] },
-    { key: 'notch', group: 'process', order: 1, inputs: ['input'] },
-    { key: 'filterBank', group: 'process', order: 2, inputs: ['notch'] },
-    { key: 'firBank', group: 'process', order: 3, inputs: ['filterBank'] },
-    { key: 'softGate', group: 'process', order: 4, inputs: ['firBank'] },
-    { key: 'gain', group: 'process', order: 5, inputs: ['softGate'] },
-    { key: 'agc', group: 'process', order: 6, inputs: ['gain'] },
-    { key: 'limiter', group: 'process', order: 7, inputs: ['agc'] },
-    { key: 'pcm24', group: 'sink', order: 8, inputs: ['limiter'] },
-    { key: 'usb', group: 'sink', order: 9, inputs: ['pcm24'] },
-  ];
+  const nodes = STATIC_PIPELINE.map((node) => ({ ...node, inputs: [...node.inputs] }));
   if (quartz) nodes.push({ key: 'quartz', group: 'quartz', order: 0, inputs: ['input'] });
   return nodes;
 }
@@ -515,7 +494,13 @@ export class VirtualDevice {
       xtalPpm: this.timebase.xtalPpm,
       calPpm: eff.ppm,
       calSource: eff.source,
+      analysis: this.analysis(),
     };
+  }
+
+  /** The timing engine runs except in `usbMic` mode, where the host does the timing. */
+  private analysis(): AnalysisState {
+    return this.mode === 'usbMic' ? 'off' : 'on';
   }
 
   /** Re-evaluates faults that change the quartz context (restarts the measurement). */
@@ -638,6 +623,9 @@ export class VirtualDevice {
       vph: st.param('beatRate', 'vph'),
       windowS: st.param('beatRate', 'windowS'),
       avgS: st.param('beatRate', 'avgS'),
+      timingLandmark: st.param('beatRate', 'timingLandmark'),
+      settleS: st.param('beatRate', 'settleS'),
+      analysis: this.analysis(),
       eventDetectEnabled: st.enabled('eventDetect'),
       prerollMs: st.param('eventDetect', 'prerollMs'),
       tailMs: st.param('eventDetect', 'tailMs'),
@@ -901,7 +889,6 @@ export class VirtualDevice {
     },
     getBeat: () => this.beatRate(),
     getSpectrum: () => this.dsp.spectrum(this.state, this.sourceHz()),
-    getMatched: () => this.dsp.matched(this.state),
     getEvents: (b) => this.getEvents(b),
     getErrors: () => ({ errors: this.errors.newest(ERROR_RING) }),
     clearErrors: () => {

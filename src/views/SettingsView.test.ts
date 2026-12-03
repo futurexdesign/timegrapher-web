@@ -7,6 +7,7 @@ import * as components from 'vuetify/components';
 import * as directives from 'vuetify/directives';
 import { clearPersistedSettings } from '@/sim';
 import { useConnectionStore } from '@/stores/connection';
+import { useDiagnosticsStore } from '@/stores/diagnostics';
 import SettingsView from './SettingsView.vue';
 
 vi.stubGlobal(
@@ -77,5 +78,26 @@ describe('SettingsView', () => {
     wrapper.unmount();
     wrapper = await mountView();
     expect(document.body.textContent).toContain('Simulator');
+  });
+
+  it('shows beat analysis diagnostics from getBeat', async () => {
+    await useConnectionStore().connect('virtual');
+    await useDiagnosticsStore().refreshBeat();
+    wrapper = await mountView();
+    const header = Array.from(document.body.querySelectorAll('.v-expansion-panel-title')).find(
+      (e) => e.textContent.includes('Beat analysis'),
+    );
+    expect(header).toBeDefined();
+    (header as HTMLElement).click();
+    await flushPromises();
+    const text = document.body.querySelector('[data-testid="beat-diagnostics"]')?.textContent;
+    expect(text).toContain('Stretch');
+    expect(text).toContain('Last cut');
+    expect(text).toContain('Handovers');
+    expect(text).toContain('Drop-timed beats');
+    expect(text).toContain('Drop fallbacks');
+    expect(text).toContain('Analysis');
+    expect(text).toContain('Beat error source');
+    expect(text).toContain('Shape windows');
   });
 });

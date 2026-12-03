@@ -63,12 +63,18 @@ export interface BlockMeta {
   params: ParamMeta[];
 }
 
-/** Filter preset names shared by filterBank and firBank. */
+/** Filter preset names shared by the listening and detection filters. */
 export const PRESET_OPTIONS: ParamOption[] = [
   { value: 0, title: 'Bypass' },
   { value: 1, title: 'Wide (~160 Hz - 16 kHz)' },
   { value: 2, title: 'Medium (~400 Hz - 12 kHz)' },
   { value: 3, title: 'Narrow (~800 Hz - 8 kHz)' },
+];
+
+/** Landmarks offered for the beatRate.timingLandmark select. */
+export const TIMING_LANDMARK_OPTIONS: ParamOption[] = [
+  { value: 0, title: 'Unlock' },
+  { value: 1, title: 'Drop' },
 ];
 
 /** Common movement rates (A/h) offered for the beatRate.vph select; 0 = auto. */
@@ -270,49 +276,6 @@ export const BLOCK_META: Record<DspBlockKey, BlockMeta> = {
       'Measures peak and RMS level of the raw input (pre) and of the final output after the filtering chain (post). Drives the meters at the top of this page and the clip counter.',
     params: [],
   },
-  matchedFilter: {
-    key: 'matchedFilter',
-    title: 'Matched filter',
-    group: 'analysis',
-    order: 1,
-    description:
-      'Learns the shape of a typical tick (a 64-sample template) and scores how well each new sound correlates with it. Once learned, the tick detector only opens on sounds that look like a tick, which rejects clicks and bumps. Keep learning on until the score is steady.',
-    params: [
-      {
-        key: 'threshold',
-        label: 'Score threshold',
-        unit: '',
-        kind: 'slider',
-        min: 0,
-        max: 2,
-        step: 0.01,
-        default: 0.35,
-        readOnly: false,
-        help: 'Minimum correlation score for an event to open.',
-      },
-      {
-        key: 'learn',
-        label: 'Learn template',
-        unit: '',
-        kind: 'switch',
-        min: 0,
-        max: 1,
-        step: 1,
-        default: 1,
-        readOnly: false,
-        help: 'While on, the template adapts to closed events.',
-      },
-      {
-        key: 'score',
-        label: 'Latest score',
-        unit: '',
-        kind: 'readonly',
-        default: 0,
-        readOnly: true,
-        help: 'Most recent correlation score.',
-      },
-    ],
-  },
   spectrum: {
     key: 'spectrum',
     title: 'Spectrum',
@@ -332,6 +295,34 @@ export const BLOCK_META: Record<DspBlockKey, BlockMeta> = {
         default: 1,
         readOnly: false,
         help: 'Analyse every Nth block; higher saves CPU.',
+      },
+    ],
+  },
+  detectFilter: {
+    key: 'detectFilter',
+    title: 'Detection filter',
+    group: 'analysis',
+    order: 1,
+    description:
+      'Filters the signal used to detect ticks without changing the USB audio. Use the mains notch to remove hum and a narrower passband if noise still hides the ticks.',
+    params: [
+      {
+        key: 'notchHz',
+        label: 'Mains notch',
+        unit: 'Hz',
+        kind: 'select',
+        options: [
+          { value: 0, title: 'Off' },
+          { value: 50, title: '50 Hz' },
+          { value: 60, title: '60 Hz' },
+        ],
+        default: 0,
+        readOnly: false,
+        help: 'Choose the frequency of your local mains if you hear hum.',
+      },
+      {
+        ...presetParam('detection filter'),
+        default: 1,
       },
     ],
   },
@@ -456,6 +447,30 @@ export const BLOCK_META: Record<DspBlockKey, BlockMeta> = {
         help: 'Integration time of the long average (also on the OLED).',
       },
       {
+        key: 'timingLandmark',
+        label: 'Timing landmark',
+        unit: '',
+        kind: 'select',
+        min: 0,
+        max: 1,
+        options: TIMING_LANDMARK_OPTIONS,
+        default: 1,
+        readOnly: false,
+        help: 'Tick edge the rate is timed on. Drop (hybrid, the default) times on the unlock until the beat templates are learned (about 6 s), then on the drop for much lower jitter; per-side amplitudes and the signed beat error come with it. Changing it restarts the fit and the averages.',
+      },
+      {
+        key: 'settleS',
+        label: 'Settle time',
+        unit: 's',
+        kind: 'slider',
+        min: 0,
+        max: 60,
+        step: 1,
+        default: 0,
+        readOnly: false,
+        help: 'After a cut, the first seconds of the new stretch are kept out of the rolling averages. Instant values are not affected.',
+      },
+      {
         key: 'calPpm',
         label: 'Clock correction',
         unit: 'ppm',
@@ -472,14 +487,14 @@ export const BLOCK_META: Record<DspBlockKey, BlockMeta> = {
 export const STATIC_PIPELINE: PipelineNode[] = [
   { key: 'input', group: 'source', order: 0, inputs: [] },
   { key: 'levelMeter', group: 'analysis', order: 0, inputs: ['input', 'limiter'] },
-  { key: 'matchedFilter', group: 'analysis', order: 1, inputs: ['input'] },
   { key: 'spectrum', group: 'analysis', order: 2, inputs: ['input'] },
-  { key: 'noiseFloor', group: 'analysis', order: 3, inputs: ['input'] },
+  { key: 'detectFilter', group: 'analysis', order: 1, inputs: ['input'] },
+  { key: 'noiseFloor', group: 'analysis', order: 3, inputs: ['detectFilter'] },
   {
     key: 'eventDetect',
     group: 'analysis',
     order: 4,
-    inputs: ['input', 'noiseFloor', 'matchedFilter'],
+    inputs: ['detectFilter', 'noiseFloor'],
   },
   { key: 'eventLog', group: 'analysis', order: 5, inputs: ['eventDetect'] },
   { key: 'beatRate', group: 'analysis', order: 6, inputs: ['eventDetect'] },
@@ -501,6 +516,29 @@ export const STATIC_PIPELINE: PipelineNode[] = [
  */
 export function blockMeta(key: string): BlockMeta | undefined {
   return (BLOCK_META as Record<string, BlockMeta | undefined>)[key];
+}
+
+/**
+ * Uses the advertised graph or the fallback, omitting unsupported blocks.
+ * Older firmware without the detection filter feeds the detector from raw input.
+ * @param blocks Supported blocks from `caps.blocks`.
+ * @param pipeline Graph from `caps.pipeline`, if available.
+ */
+export function pipelineForDevice(
+  blocks: readonly string[],
+  pipeline?: readonly PipelineNode[],
+): PipelineNode[] {
+  const present = new Set(blocks);
+  const supported = (n: PipelineNode): boolean =>
+    blockMeta(n.key) === undefined || present.has(n.key);
+  if (pipeline?.length) return pipeline.filter(supported);
+  const nodes = STATIC_PIPELINE.filter(supported);
+  if (present.has('detectFilter')) return nodes;
+  return nodes.map((n) =>
+    n.inputs.includes('detectFilter')
+      ? { ...n, inputs: n.inputs.map((key) => (key === 'detectFilter' ? 'input' : key)) }
+      : n,
+  );
 }
 
 /**

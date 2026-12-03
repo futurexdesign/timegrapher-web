@@ -96,6 +96,26 @@ describe('ping and source text', () => {
   });
 });
 
+describe('detection filter', () => {
+  it('advertises the detector branch and echoes changed settings', () => {
+    const d = dev();
+    const { caps } = d.handle('hello', {});
+    expect(caps.blocks).toContain('detectFilter');
+    expect(caps.pipeline).toEqual(
+      expect.arrayContaining([
+        { key: 'detectFilter', group: 'analysis', order: 1, inputs: ['input'] },
+        { key: 'noiseFloor', group: 'analysis', order: 3, inputs: ['detectFilter'] },
+      ]),
+    );
+    const patch = {
+      blocks: { detectFilter: { enabled: true, params: { notchHz: 50, preset: 2 } } },
+    } as const;
+    const patched = d.handle('patchState', { patch });
+    expect(patched).toMatchObject({ bypass: true, ...patch });
+    expect(d.handle('getState', {})).toEqual(patched);
+  });
+});
+
 describe('getEvents fitting', () => {
   it('returns a newest-first prefix within 2048 bytes, never tooLarge', () => {
     const clock = new ManualClock(1000);
@@ -201,5 +221,42 @@ describe('BLE build option', () => {
 
   it('a BLE link without a BLE build throws RangeError', () => {
     expect(() => dev({ linkKind: 'ble', ble: false })).toThrow(RangeError);
+  });
+});
+
+describe('analysis state', () => {
+  it('is off in usbMic mode for getBeat and getQuartz, on in standalone', () => {
+    const usb = dev({ mode: 'usbMic' });
+    expect(usb.handle('getBeat', {}).analysis).toBe('off');
+    const q = usb.handle('getQuartz', {});
+    expect(q.analysis).toBe('off');
+    expect(q.state).toBe('idle');
+    expect(q.reason).toBe('USB Audio mode');
+    const sa = dev({ mode: 'standalone' });
+    expect(sa.handle('getBeat', {}).analysis).toBe('on');
+    expect(sa.handle('getQuartz', {}).analysis).toBe('on');
+    sa.handle('setDevice', { mode: 'usbMic' });
+    expect(sa.handle('getBeat', {}).analysis).toBe('off');
+  });
+
+  it('emits the span fields of avgLong once a standalone watch is timed', () => {
+    const clock = new ManualClock(1000);
+    const d = new VirtualDevice({ clock: clock.now, seed: 3, mode: 'standalone' });
+    d.handle('patchState', { patch: { blocks: { beatRate: { params: { avgS: 30 } } } } });
+    for (let i = 0; i < 4 * 60; i++) {
+      clock.advance(250);
+      d.advance();
+    }
+    const b = d.handle('getBeat', {});
+    const a = b.avgLong;
+    expect(a.rateValid).toBe(true);
+    expect(a.rateUncertaintySDay).not.toBeNull();
+    expect(a.rateP5SDay).not.toBeNull();
+    expect(a.rateP95SDay).not.toBeNull();
+    expect(a.beatsExpected).toBeGreaterThan(0);
+    expect(a.windowsTotal).toBeGreaterThan(0);
+    expect(b.amplitudeTickDeg).not.toBeNull();
+    expect(b.beatErrorSource).toMatch(/^(unlock|drop)$/);
+    expect(b.beatErrorSignedMs).not.toBe(0);
   });
 });

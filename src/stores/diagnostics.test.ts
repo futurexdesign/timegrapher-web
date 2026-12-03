@@ -63,6 +63,8 @@ function fake(): Fake {
         return Promise.resolve({ events: [ev] });
       case 'getLink':
         return Promise.resolve(linkStatus);
+      case 'getBeat':
+        return Promise.resolve({ state: 'locking', cuts: 2, lastCut: 'gap' });
       case 'subscribe':
         return Promise.resolve({
           metricsHz: 0,
@@ -116,6 +118,17 @@ describe('diagnostics store', () => {
     await d.refreshEvents();
     expect(f.request).toHaveBeenCalledWith('getEvents', { limit: EVENT_LIMIT });
     expect(d.events).toEqual([ev]);
+  });
+
+  it('reads the beat diagnostics and clears them on disconnect', async () => {
+    const f = fake();
+    await setup(f);
+    const d = useDiagnosticsStore();
+    expect(await d.refreshBeat()).toBe(true);
+    expect(d.beat?.cuts).toBe(2);
+    expect(d.beat?.lastCut).toBe('gap');
+    await useConnectionStore().disconnect();
+    expect(d.beat).toBeNull();
   });
 
   it('reads the link status and clears it on disconnect', async () => {

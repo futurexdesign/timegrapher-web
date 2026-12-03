@@ -66,9 +66,9 @@ export type DspBlockKey =
   | 'softGate'
   | 'notch'
   | 'agc'
-  | 'matchedFilter'
   | 'firBank'
-  | 'spectrum';
+  | 'spectrum'
+  | 'detectFilter';
 
 /** filterBank.preset: 0=off, 1=wide, 2=medium, 3=narrow. */
 export type FilterPreset = 0 | 1 | 2 | 3;
@@ -98,6 +98,25 @@ export interface EventDetectParams {
   threshold: number;
   prerollMs: number;
   tailMs: number;
+  /**
+   * What stage A gates on: 0 = raw |x| of the detector input (default), 1 = the
+   * 1.5 kHz high-pass envelope (immune to hum and rumble, but handling noise
+   * gives few events, so the no-watch rule is slower). Changing it drops the
+   * event in progress. Not persisted.
+   */
+  detectSource?: 0 | 1;
+}
+
+/**
+ * detectFilter: the detector's own notch + 65-tap FIR, in front of noiseFloor
+ * and eventDetect (never the process-path blocks). The block is disabled by
+ * default and disabled it is the raw input bit for bit. Delay compensated.
+ */
+export interface DetectFilterParams {
+  /** 0 (off), 50 or 60. */
+  notchHz: 0 | 50 | 60;
+  /** 0 bypass, 1 wide (default), 2 medium, 3 narrow. */
+  preset: FilterPreset;
 }
 
 export interface SoftGateParams {
@@ -115,13 +134,6 @@ export interface AgcParams {
   tauS: number;
   /** Live AGC gain; read-only — ignored on patchState. */
   gainDb?: number;
-}
-
-export interface MatchedFilterParams {
-  threshold: number;
-  learn: number;
-  /** Latest score; read-only. */
-  score?: number;
 }
 
 export interface SpectrumParams {
@@ -142,9 +154,34 @@ export interface BeatRateParams {
   windowS?: number;
   /**
    * Integration time of {@link DspBeatRate.avgLong} in seconds, 1..60.
-   * Default 10. Also the averaging shown on the OLED. Not persisted.
+   * Default 10. Also the averaging shown on the OLED. The span fit uses at
+   * least 5 s of beats, and the uncertainty / spread of
+   * {@link DspBeatSpanWindow} need about 20 s / 15 s. Not persisted.
    */
   avgS?: number;
+  /**
+   * Landmark timed for the rate fit. 0 = unlock, 1 = hybrid drop (default).
+   * In hybrid mode the fit runs on unlock times until the beat templates are
+   * learned (16 beats per side), then hands over to drop times (see
+   * {@link DspBeatRate.timingSource}). Changing this parameter restarts the
+   * fit and the averages. See {@link DspBeatRate.beatErrorSource} for the
+   * source of beat error in hybrid mode.
+   */
+  timingLandmark?: 0 | 1;
+  /**
+   * Seconds, 0..60 (default 0). After a cut the first `settleS` s of the new
+   * stretch do not enter the rolling means ({@link DspBeatRate.avg1s},
+   * {@link DspBeatRate.avgLong}) nor its span fit, for rate, beat error and
+   * amplitude. The
+   * instant values are not affected. Not persisted.
+   */
+  settleS?: number;
+  /**
+   * Knock gate: refuse an event whose energy exceeds this multiple of the
+   * median of the last accepted beats'. 0 = off, otherwise 1.2..20 (default
+   * 2.3). Counted in {@link DspBeatRate.knocksRejected}. Not persisted.
+   */
+  knockRatio?: number;
 }
 
 export interface DspBlocksState {
@@ -159,9 +196,9 @@ export interface DspBlocksState {
   softGate?: BlockState<SoftGateParams>;
   notch?: BlockState<NotchParams>;
   agc?: BlockState<AgcParams>;
-  matchedFilter?: BlockState<MatchedFilterParams>;
   firBank?: BlockState<FilterBankParams>;
   spectrum?: BlockState<SpectrumParams>;
+  detectFilter?: BlockState<DetectFilterParams>;
 }
 
 /** Quartz measurement mode (HID_CONTROL_PLANE.md §5.3). */
@@ -236,7 +273,6 @@ export interface DspMetrics {
   postRms: number;
   noiseFloor: number;
   agcGainDb: number;
-  matchScore: number;
   clipCount: number;
   limiterCount: number;
 }
@@ -280,30 +316,155 @@ export interface DspSpectrum {
   peaks: DspSpectrumPeak[];
 }
 
-export interface DspMatched {
-  score: number;
-  templatePeak: number;
-  templateLen: number;
-  learned: boolean;
-}
-
 /** Instant or rolling-average view of rate / beat error / amplitude. */
 export interface DspBeatTimingWindow {
   rateSDay: number;
   beatErrorMs: number;
   amplitudeDeg: number;
+  /**
+   * Beat-error angle (degrees) = amplitudeDeg × π × vph / 7200 × beatErrorMs
+   * / 1000, at the nominal vph. Rolling: mean of the per-tick angles.
+   */
+  beatErrorAngleDeg: number;
   /** Instant: 0 or 1. Rolling: ticks contributing in the window. */
   samples: number;
   rateValid: boolean;
   beatErrorValid: boolean;
   amplitudeValid: boolean;
+  /** beatErrorAngleDeg is meaningful (BE and amplitude valid, locked). */
+  beatErrorAngleValid: boolean;
 }
+
+/**
+ * The long average ({@link DspBeatRate.avgLong}): a {@link DspBeatTimingWindow}
+ * whose rate (and beat error) is one least-squares fit through every accepted
+ * beat of the averaging span, plus what the span says about its own
+ * reliability. Opentimegrapher M2 / M6.
+ */
+export interface DspBeatSpanWindow extends DspBeatTimingWindow {
+  /**
+   * Uncertainty (±) of `rateSDay` in s/d: the standard error of the mean of
+   * the non-overlapping 10 s window rates in the span (sample standard
+   * deviation of those rates / √n). `null` unless the span holds at least two
+   * non-overlapping windows, i.e. `avgS` of about 20 s or more (the span is
+   * `avgS` to `avgS` + 1 s of beats and windows end on the newest complete
+   * second). It measures how well the span's rate represents the watch's
+   * rate over time, not just the fit's scatter, so it is far larger than the
+   * fit's own error on a steady watch and tracks rate wander.
+   */
+  rateUncertaintySDay: number | null;
+  /**
+   * 5th percentile of all 10 s window rates in the span (s/d), by linear
+   * interpolation. Windows end on the newest complete second and step 5 s, so
+   * neighbours overlap. `null` unless the span holds at least two windows
+   * (`avgS` of about 15 s or more).
+   */
+  rateP5SDay: number | null;
+  /** 95th percentile of the 10 s window rates; see `rateP5SDay`. */
+  rateP95SDay: number | null;
+  /**
+   * Beats that entered the span fit behind `rateSDay` (after the outlier test
+   * and, with `timingLandmark` = 1, without the unlock-timed beats before the
+   * handover once the drop-timed beats alone cover 5 s). `0` while
+   * `rateValid` is `false`.
+   */
+  beatsUsed: number;
+  /**
+   * Beats the span could hold at the locked nominal rate: the most beats a
+   * grid of the nominal half-period places between the start of the span's
+   * oldest block and the newest accepted beat, as `round(spanS / halfS) + 1`
+   * (half a beat of slack for the watch's own rate error).
+   * Denominator of the "540 of 600 beats" chip with `beatsUsed`; `beatsUsed`
+   * is not above it when both are nonzero. `0` while `rateValid` is `false`
+   * (unlocked, analysis off, after a cut, no valid span).
+   */
+  beatsExpected: number;
+  /**
+   * Shape windows of the span that gave an amplitude on both sides (drop
+   * landmark; `0` otherwise). Same counter as `amplitudeWindows.used`.
+   */
+  windowsUsed: number;
+  /**
+   * Shape windows of the span that held any beat. Same counter as
+   * `amplitudeWindows.total`; "4 of 15 windows" is `windowsUsed` of
+   * `windowsTotal`.
+   */
+  windowsTotal: number;
+}
+
+/**
+ * State of the beat analysis. `listening`: no tick since the stream reset, or
+ * the capture rate is unverified. `locking`: ticks seen, but no lock or the
+ * current stretch spans less than 5 s. `locked`: locked and the stretch spans
+ * at least 5 s (see `settled`). `noWatch`: the no-watch rule fired and no lock has held a
+ * stretch of 2 s since (`locked` may already be true again, without a rate).
+ */
+export type BeatState = 'listening' | 'locking' | 'locked' | 'noWatch';
+
+/**
+ * Whether a timing engine runs. 'off' in `usbMic` device mode: the host does
+ * the timing from the audio stream, and the device only detects ticks and the
+ * beat rate (`DspBeatRate`) or measures nothing (`DspQuartz`).
+ */
+export type AnalysisState = 'on' | 'off';
+
+/**
+ * Why the latest stretch of beats ended. `reset` is the value after a stream
+ * reset; it is not counted in `cuts`.
+ */
+export type BeatCutReason =
+  | 'none'
+  | 'reset'
+  | 'gap'
+  | 'jump'
+  | 'rate'
+  | 'clock'
+  | 'lockLost'
+  | 'noWatch';
 
 export interface DspBeatRate {
   vphRaw: number;
   vphNearest: number;
   confidence: number;
   locked: boolean;
+  /**
+   * See {@link BeatState}. With `analysis` 'off' it follows the lock alone:
+   * 'listening', 'locking' (ticks seen, no lock) or 'locked'; never 'noWatch'.
+   */
+  state: BeatState;
+  /**
+   * 'off' in `usbMic` mode (HID_CONTROL_PLANE.md §5.4): the timing engine does
+   * not run. `locked`, `vphNearest`, `vphRaw`, `confidence`,
+   * `intervalSamples` and `state` stay live; every `*Valid` flag is false, the
+   * rate, beat-error and amplitude values are 0, `stretchS` is 0 and no beats
+   * are recorded. Show "timing runs on the host" instead of the readings.
+   */
+  analysis: AnalysisState;
+  /**
+   * Cuts since the stream reset. A cut ends the stretch of beats: the next one
+   * starts with an empty fit, empty rolling means and an empty amplitude
+   * history. Counted only if the cut ended a stretch that had beats.
+   */
+  cuts: number;
+  /** Reason of the latest cut (see {@link BeatCutReason}). */
+  lastCut: BeatCutReason;
+  /**
+   * Span of the current stretch in seconds (first to latest accepted beat
+   * since the last cut, corrected clock); 0 when none is open. `rateValid` and
+   * `beatErrorValid` stay false until it reaches 5 (provisional readings; see
+   * {@link settled}).
+   */
+  stretchS: number;
+  /**
+   * The stretch spans at least 10 s: rate and beat error are final. Between 5
+   * and 10 s of stretch they are provisional and may be shown greyed. When it
+   * turns true the provisional rate and beat-error samples are dropped from
+   * the rolling mean `avg1s`, which refills from settled readings. `avgLong`
+   * is a fit through the span and is not restarted; its unlock-timed beats
+   * before the handover to drop times leave it once the drop-timed beats
+   * alone cover 5 s.
+   */
+  settled: boolean;
   intervalSamples: number;
   eventsSeen: number;
   intervalsHeld: number;
@@ -315,8 +476,27 @@ export interface DspBeatRate {
   timebaseOk: boolean;
   /** Ticks in the least-squares rate fit (0 = no fit yet). */
   ratePoints: number;
-  /** RMS unlock-time scatter about the fit (µs). */
+  /** RMS scatter of the timed landmark (unlock or drop) about the fit (µs). */
   jitterUs: number;
+  /**
+   * Landmark the fit runs on: `unlock`, or `drop` after the handover. With
+   * `timingLandmark` 1 the fit starts on unlock times while the templates
+   * learn, then its stored points are shifted onto the drop time base (not a
+   * cut; the fit's rate is continuous).
+   */
+  timingSource: 'unlock' | 'drop';
+  /** Handovers from unlock to drop times since the stream reset. */
+  handovers: number;
+  /** Beats timed at the drop by the beat template since the last stream reset. */
+  dropTimedBeats: number;
+  /**
+   * Beats that should have been timed at the drop but fell back to the unlock
+   * (template learning, correlation below 0.4, or outside the envelope ring)
+   * since the last stream reset.
+   */
+  dropFallbacks: number;
+  /** Events the knock gate refused since the last stream reset. */
+  knocksRejected: number;
   /** Sample-clock correction applied to all timing (ppm, + = board fast). */
   calPpm: number;
   /** Where calPpm came from. */
@@ -327,13 +507,46 @@ export interface DspBeatRate {
   beatErrorMs: number;
   /** Instant amplitude (degrees); same as instant.amplitudeDeg. */
   amplitudeDeg: number;
+  /**
+   * Signed beat error (ms), positive when the Tick comes late. Tick is the side
+   * that came late over the first seconds of the watch; the label holds until
+   * the nominal rate changes, so the value starts positive and can turn
+   * negative. Valid with beatErrorValid; beatErrorMs is its magnitude. Equals
+   * beatErrorMs with timingLandmark 0.
+   */
+  beatErrorSignedMs: number;
+  /**
+   * Where the beat error comes from: `unlock` (the unlock landmark: the
+   * unlock-timed fit, or the median over 2 s shape windows of the drop beat
+   * error corrected by each side's unlock-to-drop time) or `drop` (the
+   * drop-timed fit, while fewer than 3 windows exist or they disagree in sign).
+   */
+  beatErrorSource: 'unlock' | 'drop';
+  /**
+   * Amplitude of the Tick side (degrees): median over the 2 s shape windows of
+   * the averaging span. null unless timingLandmark is 1 and a window gave this
+   * side.
+   */
+  amplitudeTickDeg: number | null;
+  /** Amplitude of the Tock side (degrees); see amplitudeTickDeg. */
+  amplitudeTockDeg: number | null;
+  /**
+   * Shape windows of the averaging span: `used` gave an amplitude on both
+   * sides (and make up avgLong.amplitudeDeg), `total` held any beat. The same
+   * counters are mirrored as `avgLong.windowsUsed` / `windowsTotal`.
+   */
+  amplitudeWindows: { used: number; total: number };
   /** Configured lift angle λ (degrees). */
   liftAngleDeg: number;
   /** Latest unlock→drop lift time (ms). */
   liftTimeMs: number;
+  /** Instant beat-error angle (degrees); same as instant.beatErrorAngleDeg. */
+  beatErrorAngleDeg: number;
   rateValid: boolean;
   beatErrorValid: boolean;
   amplitudeValid: boolean;
+  /** beatErrorAngleDeg is meaningful (BE and amplitude valid, locked). */
+  beatErrorAngleValid: boolean;
   /** Last computed tick set (mirrors top-level rate/BE/amp fields). */
   instant: DspBeatTimingWindow;
   /** Rolling ~1 s arithmetic mean of instant values. */
@@ -341,10 +554,15 @@ export interface DspBeatRate {
   /** Integration time of {@link avgLong} in seconds (beatRate param avgS). */
   avgS: number;
   /**
-   * Rolling arithmetic mean of instant values over the last {@link avgS}
-   * seconds. (Replaces the fixed 10 s `avg10s` of earlier firmware.)
+   * Long average over the last {@link avgS} seconds. `rateSDay` and the
+   * drop- or unlock-timed beat error come from one fit through the beats of
+   * the span, with `rateUncertaintySDay`, `rateP5SDay`, `rateP95SDay` and
+   * the support figures `beatsUsed`, `beatsExpected`, `windowsUsed` and
+   * `windowsTotal`; amplitude and the beat-error angle keep their rolling
+   * means / shape-window medians. (Replaces the fixed 10 s `avg10s` of
+   * earlier firmware.)
    */
-  avgLong: DspBeatTimingWindow;
+  avgLong: DspBeatSpanWindow;
 }
 
 /** Origin of a sample-clock correction. */
@@ -581,6 +799,11 @@ export interface DspQuartz {
   /** Measurement state. */
   state: QuartzStateName;
   /**
+   * 'off' in `usbMic` mode: nothing is measured, `state` is 'idle', `reason`
+   * is "USB Audio mode" and the mode setting is kept. 'on' otherwise.
+   */
+  analysis: AnalysisState;
+  /**
    * Current measurement (uint32). +1 on every (re)start, never repeats while
    * the firmware runs (wraps after 2^32); a change means drop history.
    */
@@ -745,9 +968,12 @@ export interface DspBeat {
   seq: number;
   /** Bumps whenever the beat fit restarts its grid (`status` 'started'). */
   gridId: number;
-  /** Integer part of the unlock sample time (uint64 string). */
+  /**
+   * Integer part of the sample time of the timed landmark: the unlock, or the
+   * drop when beatRate.timingLandmark is 1 (uint64 string).
+   */
   sampleIndex: SampleIndexString;
-  /** Unlock time (s of signal = sample / sourceHz), sub-sample precision. */
+  /** Time of that landmark (s of signal = sample / sourceHz), sub-sample precision. */
   tS: number;
   /** Grid index in half-period units since the grid origin. */
   k: number;
@@ -1017,7 +1243,6 @@ export type HidOp =
   | 'resetTiming'
   | 'getBeat'
   | 'getSpectrum'
-  | 'getMatched'
   | 'getEvents'
   | 'getErrors'
   | 'clearErrors'
@@ -1245,11 +1470,6 @@ export interface HidGetSpectrumRequest extends HidRequestBase {
   op: 'getSpectrum';
 }
 
-/** Result: {@link DspMatched} (matched-filter score and template state). */
-export interface HidGetMatchedRequest extends HidRequestBase {
-  op: 'getMatched';
-}
-
 /**
  * Asks to own the control plane (HID_CONTROL_PLANE.md §4.6). Without
  * `takeover` it fails with `linkBusy` while another link holds a live lease.
@@ -1465,7 +1685,6 @@ export type HidRequest =
   | HidResetTimingRequest
   | HidGetBeatRequest
   | HidGetSpectrumRequest
-  | HidGetMatchedRequest
   | HidGetEventsRequest
   | HidGetErrorsRequest
   | HidClearErrorsRequest
@@ -1626,7 +1845,6 @@ export interface HidResultMap {
   resetTiming: { cleared: true };
   getBeat: DspBeatRate;
   getSpectrum: DspSpectrum;
-  getMatched: DspMatched;
   getEvents: { events: DspEvent[] };
   getErrors: { errors: DspError[] };
   clearErrors: { cleared: true };

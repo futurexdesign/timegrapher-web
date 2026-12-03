@@ -20,7 +20,6 @@ export const RAW_OPS: readonly OpName[] = [
   'resetTiming',
   'getBeat',
   'getSpectrum',
-  'getMatched',
   'getEvents',
   'getErrors',
   'clearErrors',

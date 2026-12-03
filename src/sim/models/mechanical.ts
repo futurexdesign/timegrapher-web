@@ -22,8 +22,12 @@
  * a perfectly calibrated device reports the configured rate.
  */
 import type {
+  AnalysisState,
+  BeatCutReason,
+  BeatState,
   DspBeat,
   DspBeatRate,
+  DspBeatSpanWindow,
   DspBeatTimingWindow,
   DspEvent,
   TimebaseSource,
@@ -100,6 +104,16 @@ export interface MechanicalConfig {
   windowS: number;
   /** `beatRate.avgS` (s). */
   avgS: number;
+  /** `beatRate.timingLandmark`: 0 = unlock, 1 = drop. */
+  timingLandmark: number;
+  /** `beatRate.settleS` (s): start of a stretch kept out of the rolling means. */
+  settleS: number;
+  /**
+   * Whether the timing engine runs (default 'on'). 'off' in `usbMic` mode: the
+   * snapshot keeps the lock figures live and reports every reading as invalid
+   * (0), and no stretch of beats is kept.
+   */
+  analysis?: AnalysisState;
   /** `eventDetect.enabled`. */
   eventDetectEnabled: boolean;
   /** `eventDetect.prerollMs`. */
@@ -134,6 +148,28 @@ const BEAT_FIT_MAX_REJECTS = 4;
 const INTERVAL_HIST = 16;
 const AMP_HIST = 8;
 const EVENT_LOG_CAP = 32;
+/** Stretch length (s) at which rate and beat error become valid (provisional). */
+const PROVISIONAL_S = 5;
+/** Stretch length (s) at which the readings are final (`settled`). */
+const SETTLED_S = 10;
+/** Stretch length (s) that ends the `noWatch` state once a lock holds it. */
+const NO_WATCH_CLEAR_S = 2;
+/** Seconds without a tick, after ticks were seen, that fire the no-watch rule. */
+const NO_WATCH_S = 3;
+/** Stretch length (s) after which the drop templates are learned and timing hands over. */
+const HANDOVER_S = 6;
+/** Probability that a drop-timed beat falls back to the unlock time. */
+const DROP_FALLBACK_PROB = 0.01;
+/** Scatter of the drop landmark relative to the unlock landmark. */
+const DROP_JITTER_FACTOR = 0.35;
+/** Length (s) of one shape window of the amplitude history. */
+const SHAPE_WINDOW_S = 2;
+/** Length (s) of one window rate behind the uncertainty / spread. */
+const SPAN_WINDOW_S = 10;
+/** Step (s) between window rates behind the spread (non-overlapping: 2 steps). */
+const SPAN_STEP_S = 5;
+/** Shape windows needed before the beat error is taken from the unlock landmark. */
+const SHAPE_WINDOWS_FOR_UNLOCK_BE = 3;
 
 interface FitPoint {
   /** Absolute grid index. */
@@ -149,14 +185,36 @@ interface AvgSample {
   rate: number;
   be: number;
   amp: number;
+  /** Beat-error angle (degrees) of this tick. */
+  angle: number;
   rateOk: boolean;
   beOk: boolean;
   ampOk: boolean;
+  /** Pushed before the stretch was settled: dropped when it settles. */
+  provisional: boolean;
+}
+
+/** One beat with an amplitude, kept for the per-side shape windows. */
+interface ShapeBeat {
+  t: number;
+  /** Physical side of the escapement (parity of the beat's escapement index). */
+  side: 0 | 1;
+  amp: number;
+}
+
+/** Per-side medians over the shape windows of the span. */
+interface ShapeSummary {
+  tickDeg: number | null;
+  tockDeg: number | null;
+  used: number;
+  total: number;
 }
 
 interface FitResult {
   rateSDay: number;
   beatErrorMs: number;
+  /** Beat error with the Tick-late sign (ms); 0 while `beatErrorValid` is false. */
+  beatErrorSignedMs: number;
   beatErrorValid: boolean;
   jitterUs: number;
   points: number;
@@ -166,11 +224,38 @@ const EMPTY_WINDOW: DspBeatTimingWindow = {
   rateSDay: 0,
   beatErrorMs: 0,
   amplitudeDeg: 0,
+  beatErrorAngleDeg: 0,
   samples: 0,
   rateValid: false,
   beatErrorValid: false,
   amplitudeValid: false,
+  beatErrorAngleValid: false,
 };
+
+const EMPTY_SPAN_WINDOW: DspBeatSpanWindow = {
+  ...EMPTY_WINDOW,
+  rateUncertaintySDay: null,
+  rateP5SDay: null,
+  rateP95SDay: null,
+  beatsUsed: 0,
+  beatsExpected: 0,
+  windowsUsed: 0,
+  windowsTotal: 0,
+};
+
+const EMPTY_SHAPE: ShapeSummary = { tickDeg: null, tockDeg: null, used: 0, total: 0 };
+
+/**
+ * Beat-error angle as the firmware defines it:
+ * `amplitude x pi x vph / 7200 x BE(s)`.
+ * @param amplitudeDeg Amplitude (degrees).
+ * @param beatErrorMs Beat error (ms).
+ * @param vph Nominal A/h.
+ * @returns Angle in degrees.
+ */
+export function beatErrorAngle(amplitudeDeg: number, beatErrorMs: number, vph: number): number {
+  return (amplitudeDeg * Math.PI * vph * (beatErrorMs / 1000)) / 7200;
+}
 
 /**
  * Amplitude from lift time as the firmware computes it (Witschi):
@@ -207,6 +292,32 @@ export function liftTimeFromAmplitude(
   return Math.asin(ratio) / (Math.PI * f);
 }
 
+/**
+ * Sample standard deviation.
+ * @param v Values (at least two).
+ * @returns Standard deviation with n - 1 in the divisor.
+ */
+function sampleSd(v: readonly number[]): number {
+  const m = mean(v);
+  return Math.sqrt(v.reduce((a, x) => a + (x - m) * (x - m), 0) / (v.length - 1));
+}
+
+/**
+ * Percentile by linear interpolation.
+ * @param v Values (not empty).
+ * @param q Fraction, 0..1.
+ * @returns Interpolated value.
+ */
+function percentile(v: readonly number[], q: number): number {
+  const sorted = [...v].sort((a, b) => a - b);
+  const pos = q * (sorted.length - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  const a = sorted[lo] ?? 0;
+  const b = sorted[hi] ?? a;
+  return a + (b - a) * (pos - lo);
+}
+
 /** Simulated mechanical watch plus the firmware's beat analysis. */
 export class MechanicalModel {
   /** Physical parameters; mutate freely between advances. */
@@ -234,7 +345,14 @@ export class MechanicalModel {
   private vphRaw = 0;
   private confidence = 0;
 
-  private grid: { origin: number; nominalUs: number; lastK: number; lastT: number } | null = null;
+  private grid: {
+    origin: number;
+    nominalUs: number;
+    lastK: number;
+    lastT: number;
+    /** Physical side (escapement index parity) of grid index k = 0. */
+    side0: 0 | 1;
+  } | null = null;
   private rejects = 0;
   private fit: FitPoint[] = [];
   private amps: number[] = [];
@@ -243,6 +361,27 @@ export class MechanicalModel {
   private liftTimeMs = 0;
   private instant: DspBeatTimingWindow = { ...EMPTY_WINDOW };
   private lastTickTrueT = -1;
+  private cuts = 0;
+  private lastCut: BeatCutReason = 'reset';
+  /** Signal time of the first accepted beat of the open stretch; -1 when none. */
+  private stretchStartT = -1;
+  private stretchEndT = -1;
+  private settledDone = false;
+  private noWatchLatched = false;
+  private landmark = 0;
+  private settleS = 0;
+  private timingSource: 'unlock' | 'drop' = 'unlock';
+  private handovers = 0;
+  private dropTimedBeats = 0;
+  private dropFallbacks = 0;
+  /** Physical side that is the Tick (the side that came late at first); null until known. */
+  private tickSide: 0 | 1 | null = null;
+  /** Nominal half-period (µs) the Tick label belongs to. */
+  private tickNominalUs = 0;
+  /** Physical side of the tick being analysed. */
+  private currentSide: 0 | 1 = 0;
+  /** Beats with an amplitude of the open stretch, for the shape windows. */
+  private shape: ShapeBeat[] = [];
 
   /**
    * @param rng Random source (jitter, missed beats, amplitude scatter).
@@ -272,6 +411,19 @@ export class MechanicalModel {
     this.liftTimeMs = 0;
     this.instant = { ...EMPTY_WINDOW };
     this.lastTickTrueT = -1;
+    this.cuts = 0;
+    this.lastCut = 'reset';
+    this.stretchStartT = -1;
+    this.stretchEndT = -1;
+    this.settledDone = false;
+    this.noWatchLatched = false;
+    this.timingSource = 'unlock';
+    this.handovers = 0;
+    this.dropTimedBeats = 0;
+    this.dropFallbacks = 0;
+    this.tickSide = null;
+    this.tickNominalUs = 0;
+    this.shape = [];
   }
 
   /** @returns Seconds of signal time since the last tick (large when none yet). */
@@ -294,8 +446,11 @@ export class MechanicalModel {
     const out: MechanicalOutput = { beats: [], events: [] };
     this.trueT += dtS;
     this.boardT += dtS * (1 + cfg.xtalPpm * 1e-6);
+    this.settleS = cfg.settleS;
+    if (cfg.timingLandmark !== this.landmark) this.changeLandmark(cfg.timingLandmark);
     if (!cfg.attached) {
       this.scheduled = false;
+      this.checkNoWatch();
       return out;
     }
     if (!this.scheduled) this.scheduleFirst(cfg);
@@ -304,7 +459,67 @@ export class MechanicalModel {
       if (!this.nextMissed) this.tick(this.nextArrival, cfg, out);
       this.scheduleNext(cfg);
     }
+    this.checkNoWatch();
+    if (this.noWatchLatched && this.stretchS() >= NO_WATCH_CLEAR_S) this.noWatchLatched = false;
     return out;
+  }
+
+  /** @returns Span of the open stretch (s), 0 when none is open. */
+  private stretchS(): number {
+    return this.stretchStartT < 0 ? 0 : Math.max(0, this.stretchEndT - this.stretchStartT);
+  }
+
+  /** Fires the no-watch rule once the ticks stop after a watch was heard. */
+  private checkNoWatch(): void {
+    if (this.noWatchLatched || this.eventCount === 0 || this.sinceTickS <= NO_WATCH_S) return;
+    this.endStretch('noWatch');
+    this.dropLock();
+    this.noWatchLatched = true;
+  }
+
+  /**
+   * Switches the timed landmark: restarts the fit and the averages, as the
+   * firmware does.
+   * @param landmark New `beatRate.timingLandmark`.
+   */
+  private changeLandmark(landmark: number): void {
+    this.landmark = landmark;
+    this.timingSource = 'unlock';
+    this.fit = [];
+    this.lastFit = null;
+    this.instant = { ...EMPTY_WINDOW };
+    this.clearAverages();
+  }
+
+  /**
+   * Ends the open stretch (a cut). Counted only when the stretch had beats.
+   * @param reason Why the stretch ended.
+   */
+  private endStretch(reason: BeatCutReason): void {
+    if (this.stretchStartT < 0) return;
+    this.cuts++;
+    this.lastCut = reason;
+    this.stretchStartT = -1;
+    this.stretchEndT = -1;
+    this.settledDone = false;
+    this.timingSource = 'unlock';
+    this.instant = { ...EMPTY_WINDOW };
+    this.avg = [];
+    this.amps = [];
+    this.shape = [];
+  }
+
+  /** @returns The beat analysis state (see {@link BeatState}). */
+  private state(cfg: MechanicalConfig): BeatState {
+    if (cfg.analysis === 'off') {
+      if (this.eventCount === 0 || !cfg.timebaseOk) return 'listening';
+      return this.locked ? 'locked' : 'locking';
+    }
+    const stretch = this.stretchS();
+    if (this.noWatchLatched && !(this.locked && stretch >= NO_WATCH_CLEAR_S)) return 'noWatch';
+    if (this.eventCount === 0 || !cfg.timebaseOk) return 'listening';
+    if (this.locked && stretch >= PROVISIONAL_S) return 'locked';
+    return 'locking';
   }
 
   /**
@@ -314,16 +529,28 @@ export class MechanicalModel {
    */
   snapshot(cfg: MechanicalConfig): DspBeatRate {
     const nowT = this.trueT;
-    const w1 = this.windowMean(nowT, 1);
-    const wl = this.windowMean(nowT, cfg.avgS);
-    const fit = this.locked && cfg.timebaseOk ? this.lastFit : null;
-    const inst = this.locked && cfg.timebaseOk ? this.instant : EMPTY_WINDOW;
+    const analysis: AnalysisState = cfg.analysis ?? 'on';
+    const live = analysis === 'on';
+    const w1 = live ? this.windowMean(nowT, 1) : { ...EMPTY_WINDOW };
+    const shape = live ? this.shapeSummary(cfg) : EMPTY_SHAPE;
+    const wl = live ? this.spanWindow(nowT, cfg, shape) : { ...EMPTY_SPAN_WINDOW };
+    const fit = live && this.locked && cfg.timebaseOk ? this.lastFit : null;
+    const inst = live && this.locked && cfg.timebaseOk ? this.instant : EMPTY_WINDOW;
     const medianIv = median(this.intervals);
+    const stretch = live && this.locked ? this.stretchS() : 0;
+    const dropFit = cfg.timingLandmark === 1 && this.timingSource === 'drop';
+    const signed = inst.beatErrorValid && fit ? fit.beatErrorSignedMs : 0;
     return {
       vphRaw: this.vphRaw,
       vphNearest: this.locked ? this.vphNearest : 0,
       confidence: this.locked ? this.confidence : 0,
       locked: this.locked && cfg.timebaseOk,
+      state: this.state(cfg),
+      analysis,
+      cuts: this.cuts,
+      lastCut: this.lastCut,
+      stretchS: stretch,
+      settled: stretch >= SETTLED_S,
       intervalSamples: Math.round(medianIv * cfg.sourceHz),
       eventsSeen: Math.min(EVENT_LOG_CAP, this.eventCount),
       intervalsHeld: this.intervals.length,
@@ -331,17 +558,31 @@ export class MechanicalModel {
       sourceHzMeasured: cfg.sourceHz * (1 + cfg.xtalPpm * 1e-6),
       timebaseOk: cfg.timebaseOk,
       ratePoints: fit?.points ?? 0,
-      jitterUs: fit?.jitterUs ?? 0,
+      jitterUs: (fit?.jitterUs ?? 0) * (this.timingSource === 'drop' ? DROP_JITTER_FACTOR : 1),
+      timingSource: this.timingSource,
+      handovers: this.handovers,
+      dropTimedBeats: this.dropTimedBeats,
+      dropFallbacks: this.dropFallbacks,
+      knocksRejected: 0,
       calPpm: cfg.calPpm,
       calSource: cfg.calSource,
       rateSDay: inst.rateSDay,
       beatErrorMs: inst.beatErrorMs,
       amplitudeDeg: inst.amplitudeDeg,
+      beatErrorSignedMs: signed,
+      // With the drop landmark the beat error comes from the unlock landmark once
+      // enough shape windows agree, else from the drop-timed fit.
+      beatErrorSource: dropFit && shape.used < SHAPE_WINDOWS_FOR_UNLOCK_BE ? 'drop' : 'unlock',
+      amplitudeTickDeg: shape.tickDeg,
+      amplitudeTockDeg: shape.tockDeg,
+      amplitudeWindows: { used: shape.used, total: shape.total },
+      beatErrorAngleDeg: inst.beatErrorAngleDeg,
       liftAngleDeg: cfg.liftAngleDeg,
       liftTimeMs: this.liftTimeMs,
       rateValid: inst.rateValid,
       beatErrorValid: inst.beatErrorValid,
       amplitudeValid: inst.amplitudeValid,
+      beatErrorAngleValid: inst.beatErrorAngleValid,
       instant: { ...inst },
       avg1s: w1,
       avgS: cfg.avgS,
@@ -353,6 +594,7 @@ export class MechanicalModel {
   clearAverages(): void {
     this.avg = [];
     this.amps = [];
+    this.shape = [];
     this.liftTimeMs = 0;
   }
 
@@ -406,6 +648,7 @@ export class MechanicalModel {
 
   private tick(ta: number, cfg: MechanicalConfig, out: MechanicalOutput): void {
     this.lastTickTrueT = this.trueT;
+    this.currentSide = (this.physIdx & 1) === 0 ? 0 : 1;
     const p = this.params;
     const liftS = liftTimeFromAmplitude(
       Math.max(50, p.amplitudeDeg + this.rng.gaussian() * p.amplitudeJitterDeg),
@@ -460,6 +703,7 @@ export class MechanicalModel {
     this.lastEventT = ta;
 
     if (this.intervals.length < 4 || !cfg.beatRateEnabled || !cfg.timebaseOk) {
+      this.endStretch(cfg.timebaseOk ? 'lockLost' : 'clock');
       this.dropLock();
       this.updateRaw();
       this.pushAvg(false);
@@ -474,6 +718,7 @@ export class MechanicalModel {
     this.vphNearest = lockNow ? nearest : 0;
     this.confidence = lockNow ? Math.max(0, 1 - best / (tol + 1)) : 0;
     if (!lockNow) {
+      this.endStretch('lockLost');
       this.dropLock();
       this.vphRaw = 3600 / Math.max(median(this.intervals), 1e-9);
       this.pushAvg(false);
@@ -509,17 +754,23 @@ export class MechanicalModel {
     let k = 0;
     let started = false;
     const g = this.grid;
-    if (g === null || g.nominalUs !== nominalUs) {
+    let cutReason: BeatCutReason = 'none';
+    if (g === null) {
       started = true;
+    } else if (g.nominalUs !== nominalUs) {
+      started = true;
+      cutReason = 'rate';
     } else {
       const steps = (ta - g.lastT) / nominalS;
       const whole = Math.floor(steps + 0.5);
       const gridErr = Math.abs(steps - whole);
       if (whole > BEAT_FIT_MAX_GAP) {
         started = true;
+        cutReason = 'gap';
       } else if (whole < 1 || gridErr > BEAT_FIT_MAX_GRID_ERR) {
         if (++this.rejects >= BEAT_FIT_MAX_REJECTS) {
           started = true;
+          cutReason = 'jump';
         } else {
           out.beats.push(
             this.makeBeat(ta, g.lastK + whole, 'rejected', liftS, cfg, g.origin, nominalUs),
@@ -531,7 +782,9 @@ export class MechanicalModel {
       }
     }
     if (started) {
-      this.grid = { origin: ta, nominalUs, lastK: 0, lastT: ta };
+      if (cutReason !== 'none') this.endStretch(cutReason);
+      this.stretchStartT = ta;
+      this.grid = { origin: ta, nominalUs, lastK: 0, lastT: ta, side0: this.currentSide };
       this.gridId++;
       this.fit = [];
       this.rejects = 0;
@@ -544,12 +797,38 @@ export class MechanicalModel {
     }
     const grid = this.grid;
     if (grid === null) return;
+    this.stretchEndT = ta;
+    if (nominalUs !== this.tickNominalUs) {
+      // The Tick label holds until the nominal rate changes.
+      this.tickNominalUs = nominalUs;
+      this.tickSide = null;
+    }
+    this.updateTimingSource(cfg);
     this.fit.push({ k, ub: (ta - grid.origin) * 1e6 - k * nominalUs, t: ta });
     while (this.fit.length > 1 && ta - (this.fit[0]?.t ?? ta) > cfg.windowS) this.fit.shift();
     this.solve(nominalUs, cfg);
     const beat = this.makeBeat(ta, k, status, liftS, cfg, grid.origin, nominalUs);
     out.beats.push(beat);
     this.updateAmplitude(beat);
+  }
+
+  /**
+   * Counts drop-timed beats and fallbacks, and hands the fit over to drop
+   * times once the templates are learned (a stretch of {@link HANDOVER_S}).
+   */
+  private updateTimingSource(cfg: MechanicalConfig): void {
+    if (cfg.timingLandmark !== 1) return;
+    if (this.timingSource === 'unlock') {
+      this.dropFallbacks++;
+      if (this.stretchS() >= HANDOVER_S) {
+        this.timingSource = 'drop';
+        this.handovers++;
+      }
+    } else if (this.rng.chance(DROP_FALLBACK_PROB)) {
+      this.dropFallbacks++;
+    } else {
+      this.dropTimedBeats++;
+    }
   }
 
   private makeBeat(
@@ -598,6 +877,20 @@ export class MechanicalModel {
         g.nominalUs,
       ),
     );
+  }
+
+  /**
+   * Gives the beat error its sign: positive when the Tick comes late. The Tick
+   * is the side that came late when the beat error first read.
+   * @param c Fitted alternating term (µs): positive when grid-even beats are late.
+   * @param beatErrorMs Magnitude (ms).
+   * @returns Signed beat error (ms).
+   */
+  private signBeatError(c: number, beatErrorMs: number): number {
+    const side0 = this.grid?.side0 ?? 0;
+    const lateSide: 0 | 1 = c >= 0 ? side0 : side0 === 0 ? 1 : 0;
+    this.tickSide ??= lateSide;
+    return lateSide === this.tickSide ? beatErrorMs : -beatErrorMs;
   }
 
   /** Least-squares fit `u = a + d k + c s` over the window. */
@@ -656,9 +949,11 @@ export class MechanicalModel {
     const corr = 1 + cfg.calPpm * 1e-6;
     const trueHalfUs = (nominalUs + d) / corr;
     const rate = (1 - trueHalfUs / nominalUs) * 86400;
+    const beatErrorMs = (2 * Math.abs(c)) / corr / 1000;
     this.lastFit = {
       rateSDay: rate,
-      beatErrorMs: (2 * Math.abs(c)) / corr / 1000,
+      beatErrorMs,
+      beatErrorSignedMs: alt ? this.signBeatError(c, beatErrorMs) : 0,
       beatErrorValid: alt,
       jitterUs: Math.sqrt(ss / m) / corr,
       points: m,
@@ -670,32 +965,51 @@ export class MechanicalModel {
       this.amps.push(beat.amplitudeDeg);
       if (this.amps.length > AMP_HIST) this.amps.shift();
       this.liftTimeMs = beat.liftMs;
+      this.shape.push({ t: beat.tS, side: this.currentSide, amp: beat.amplitudeDeg });
+      const cutoff = beat.tS - 61;
+      while (this.shape.length > 0 && (this.shape[0]?.t ?? cutoff) < cutoff) this.shape.shift();
     }
-    const f = this.lastFit;
+    // Rate and beat error stay invalid until the stretch spans PROVISIONAL_S.
+    const f = this.stretchS() >= PROVISIONAL_S ? this.lastFit : null;
     const ampOk = this.amps.length >= 2;
+    const rateOk = f !== null;
+    const beOk = f?.beatErrorValid === true;
+    const amp = ampOk ? median(this.amps) : 0;
+    const be = f !== null && beOk ? f.beatErrorMs : 0;
+    const angleOk = beOk && ampOk;
     this.instant = {
       rateSDay: f?.rateSDay ?? 0,
-      beatErrorMs: f?.beatErrorValid === true ? f.beatErrorMs : 0,
-      amplitudeDeg: ampOk ? median(this.amps) : 0,
-      samples: f === null ? 0 : 1,
-      rateValid: f !== null,
-      beatErrorValid: f?.beatErrorValid === true,
+      beatErrorMs: be,
+      amplitudeDeg: amp,
+      beatErrorAngleDeg: angleOk ? beatErrorAngle(amp, be, this.vphNearest) : 0,
+      samples: rateOk ? 1 : 0,
+      rateValid: rateOk,
+      beatErrorValid: beOk,
       amplitudeValid: ampOk,
+      beatErrorAngleValid: angleOk,
     };
-    this.pushAvg(f !== null);
+    this.pushAvg(rateOk || ampOk);
   }
 
   private pushAvg(push: boolean): void {
     if (!push) return;
+    const stretch = this.stretchS();
+    if (stretch < this.settleS) return;
+    if (!this.settledDone && stretch >= SETTLED_S) {
+      this.settledDone = true;
+      this.avg = this.avg.filter((a) => !a.provisional);
+    }
     const i = this.instant;
     this.avg.push({
       t: this.trueT,
       rate: i.rateSDay,
       be: i.beatErrorMs,
       amp: i.amplitudeDeg,
+      angle: i.beatErrorAngleDeg,
       rateOk: i.rateValid,
       beOk: i.beatErrorValid,
       ampOk: i.amplitudeValid,
+      provisional: !this.settledDone,
     });
     const cutoff = this.trueT - 61;
     while (this.avg.length > 0 && (this.avg[0]?.t ?? cutoff) < cutoff) this.avg.shift();
@@ -707,14 +1021,110 @@ export class MechanicalModel {
     const r = sel.filter((a) => a.rateOk);
     const b = sel.filter((a) => a.beOk);
     const a = sel.filter((x) => x.ampOk);
+    const g = sel.filter((x) => x.beOk && x.ampOk);
     return {
       rateSDay: mean(r.map((x) => x.rate)),
       beatErrorMs: mean(b.map((x) => x.be)),
       amplitudeDeg: mean(a.map((x) => x.amp)),
+      beatErrorAngleDeg: mean(g.map((x) => x.angle)),
       samples: Math.max(r.length, b.length, a.length),
       rateValid: r.length >= 2,
       beatErrorValid: b.length >= 2,
       amplitudeValid: a.length >= 2,
+      beatErrorAngleValid: g.length >= 2,
     };
+  }
+
+  /**
+   * Per-side amplitude over the 2 s shape windows of the averaging span, and
+   * the window counters. Sides and amplitudes need the drop landmark.
+   */
+  private shapeSummary(cfg: MechanicalConfig): ShapeSummary {
+    if (!this.locked || this.stretchStartT < 0) return EMPTY_SHAPE;
+    const ref = this.stretchEndT;
+    const from = Math.max(ref - cfg.avgS - 1, this.stretchStartT + this.settleS);
+    const sel = this.shape.filter((b) => b.t >= from && b.t <= ref);
+    const windows = new Map<number, { 0: number[]; 1: number[] }>();
+    for (const b of sel) {
+      const i = Math.floor((ref - b.t) / SHAPE_WINDOW_S);
+      const w = windows.get(i) ?? { 0: [], 1: [] };
+      w[b.side].push(b.amp);
+      windows.set(i, w);
+    }
+    const drop = cfg.timingLandmark === 1;
+    const tick = this.tickSide ?? 0;
+    const tickAmps: number[] = [];
+    const tockAmps: number[] = [];
+    let used = 0;
+    for (const w of windows.values()) {
+      if (!drop) continue;
+      const a = w[tick];
+      const o = w[tick === 0 ? 1 : 0];
+      if (a.length > 0) tickAmps.push(median(a));
+      if (o.length > 0) tockAmps.push(median(o));
+      if (a.length > 0 && o.length > 0) used++;
+    }
+    return {
+      tickDeg: tickAmps.length > 0 ? median(tickAmps) : null,
+      tockDeg: tockAmps.length > 0 ? median(tockAmps) : null,
+      used,
+      total: windows.size,
+    };
+  }
+
+  /**
+   * The long average with the span's own reliability: uncertainty and spread of
+   * the 10 s window rates, and the beat / window support counts.
+   */
+  private spanWindow(nowT: number, cfg: MechanicalConfig, shape: ShapeSummary): DspBeatSpanWindow {
+    const base = this.windowMean(nowT, cfg.avgS);
+    if (!base.rateValid) return { ...EMPTY_SPAN_WINDOW, ...base };
+    const sel = this.avg.filter((a) => nowT - a.t <= cfg.avgS && a.rateOk);
+    const first = sel[0]?.t ?? nowT;
+    const last = sel[sel.length - 1]?.t ?? nowT;
+    const halfS = this.vphNearest > 0 ? 3600 / this.vphNearest : 0;
+    const expected = halfS > 0 ? Math.round((last - first) / halfS) + 1 : 0;
+    const rates = this.windowRates(nowT, cfg.avgS, sel);
+    const spread = rates.all;
+    const uncertainty =
+      rates.independent.length >= 2
+        ? sampleSd(rates.independent) / Math.sqrt(rates.independent.length)
+        : null;
+    return {
+      ...base,
+      rateUncertaintySDay: uncertainty,
+      rateP5SDay: spread.length >= 2 ? percentile(spread, 0.05) : null,
+      rateP95SDay: spread.length >= 2 ? percentile(spread, 0.95) : null,
+      beatsUsed: Math.min(sel.length, expected),
+      beatsExpected: expected,
+      windowsUsed: shape.used,
+      windowsTotal: shape.total,
+    };
+  }
+
+  /**
+   * Rates of the 10 s windows of the span. Windows end on the newest complete
+   * second and step 5 s back; every second one does not overlap the first.
+   */
+  private windowRates(
+    nowT: number,
+    spanS: number,
+    sel: readonly AvgSample[],
+  ): { all: number[]; independent: number[] } {
+    const all: number[] = [];
+    const independent: number[] = [];
+    const first = sel[0]?.t ?? nowT;
+    const end0 = Math.floor(nowT);
+    for (let j = 0; ; j++) {
+      const end = end0 - j * SPAN_STEP_S;
+      const start = end - SPAN_WINDOW_S;
+      if (start < nowT - spanS - 1 || first > start + 0.5) break;
+      const inside = sel.filter((a) => a.t > start && a.t <= end);
+      if (inside.length < 2) break;
+      const rate = mean(inside.map((a) => a.rate));
+      all.push(rate);
+      if (j % 2 === 0) independent.push(rate);
+    }
+    return { all, independent };
   }
 }
