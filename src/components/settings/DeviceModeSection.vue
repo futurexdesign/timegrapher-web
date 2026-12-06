@@ -4,11 +4,14 @@
  * timegrapher" (`setDevice`, persisted to flash). The choice is disabled with
  * an explanation while the USB audio stream is open (the device refuses a
  * flash write then). Shows saved / unsaved, running and the stream state.
+ * In usbMic mode the USB audio source (which pickup the stream carries) is
+ * chosen below; it stays enabled while streaming (no flash write).
  * Rendered only when `caps.deviceMode` exists.
  */
 import { computed } from 'vue';
 import type { DeviceMode } from '@/protocol/types';
 import { useDeviceStore } from '@/stores/device';
+import UsbSourceSelect from './UsbSourceSelect.vue';
 
 const device = useDeviceStore();
 
@@ -60,6 +63,7 @@ async function choose(m: DeviceMode | null): Promise<void> {
         </template>
       </v-radio>
     </v-radio-group>
+    <div class="mt-3"><UsbSourceSelect hint /></div>
     <div class="d-flex flex-wrap ga-2 mt-3">
       <v-chip
         size="small"

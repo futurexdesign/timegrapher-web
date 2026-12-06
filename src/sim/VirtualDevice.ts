@@ -24,6 +24,7 @@ import type {
   DeviceMode,
   DeviceStatus,
   DeviceStreamState,
+  UsbSource,
   DspBeat,
   DspBeatRate,
   DspBeats,
@@ -295,6 +296,8 @@ export class VirtualDevice {
   private flashMode: DeviceMode;
   private runRequested: boolean;
   private usbStreaming: boolean;
+  /** USB audio source (RAM only on the device; boot is mechanical). */
+  private usbSource: UsbSource = 'mechanical';
   private wasRunning: boolean;
 
   private readonly events = new NumberedRing<DspEvent>(EVENT_RING);
@@ -481,6 +484,8 @@ export class VirtualDevice {
       usbStreaming: this.usbStreaming,
       streamState,
       saved: this.flashMode === this.mode,
+      usbSource: this.usbSource,
+      usbSources: this.usbSources(),
     };
   }
 
@@ -931,6 +936,7 @@ export class VirtualDevice {
     },
     getDevice: () => this.status(),
     setDevice: (b) => this.setDevice(b.mode),
+    setUsbSource: (b) => this.setUsbSource(b.source),
     start: () => {
       if (this.faults.backendUnhealthy) {
         throw new DeviceError('badRequest', 'capture backend error (stream state: error)', 'start');
@@ -1137,6 +1143,26 @@ export class VirtualDevice {
     const res = this.subscription.apply(b, this.clock());
     this.seedBaselines();
     return res;
+  }
+
+  /** @returns The sources this build can stream (LCD and motor need the PCM1808 / MUX). */
+  private usbSources(): UsbSource[] {
+    return this.hasQuartz ? ['mechanical', 'motor', 'lcd'] : ['mechanical'];
+  }
+
+  /** RAM only, so allowed while streaming, as in firmware. */
+  private setUsbSource(name: string): DeviceStatus {
+    const src = (['mechanical', 'motor', 'lcd'] as const).find(
+      (s) => s === name.toLowerCase() || (s === 'mechanical' && name.toLowerCase() === 'mech'),
+    );
+    if (src === undefined) {
+      throw new DeviceError('badParam', 'source must be mechanical, motor or lcd', 'setUsbSource');
+    }
+    if (!this.usbSources().includes(src)) {
+      throw new DeviceError('badParam', 'this board cannot stream that source', 'setUsbSource');
+    }
+    this.usbSource = src;
+    return this.status();
   }
 
   private setDevice(name: string): DeviceStatus {

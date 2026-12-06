@@ -3,7 +3,8 @@
  * Header bar of the Time Grapher view: Mechanical | Quartz toggle (Quartz
  * hidden without `caps.quartz`), quartz sub-mode (Motor / LCD / Fork), the
  * prominent Start / Stop button, quartz Restart, capture-mode select (needs
- * `caps.deviceMode`) and status chips.
+ * `caps.deviceMode`), the USB audio source select (usbMic mode) and status
+ * chips.
  *
  * Switching view while running moves the subscription claim: the old store
  * releases, the mode is patched (`patchState {quartz:{mode}}`; mechanical is
@@ -15,6 +16,7 @@ import { useDeviceStore } from '@/stores/device';
 import { useMechanicalStore } from '@/stores/mechanical';
 import { useQuartzStore } from '@/stores/quartz';
 import type { DeviceMode } from '@/protocol/types';
+import UsbSourceSelect from '@/components/settings/UsbSourceSelect.vue';
 
 import type { QuartzSubMode, TimegrapherKind } from './types';
 
@@ -130,6 +132,7 @@ const MODES: { title: string; value: DeviceMode }[] = [
         style="max-width: 190px"
         @update:model-value="(m: DeviceMode) => device.setMode(m)"
       />
+      <UsbSourceSelect />
 
       <v-btn
         v-if="kind === 'quartz' && hasQuartz"

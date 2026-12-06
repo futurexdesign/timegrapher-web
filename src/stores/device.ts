@@ -1,6 +1,7 @@
 /**
- * Device store: capture mode (usbMic / standalone) and run control
- * (start / stop) via the `getDevice`, `setDevice`, `start` and `stop` ops.
+ * Device store: capture mode (usbMic / standalone), the USB audio source
+ * (which pickup the usbMic stream carries) and run control (start / stop) via
+ * the `getDevice`, `setDevice`, `setUsbSource`, `start` and `stop` ops.
  *
  * The ops need `hello.caps.deviceMode`. On firmware without it capture is
  * always on, so `running` is true while connected and the controls are hidden
@@ -11,7 +12,7 @@
  */
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue';
 import { defineStore } from 'pinia';
-import type { DeviceMode, DeviceStatus } from '@/protocol/types';
+import type { DeviceMode, DeviceStatus, UsbSource } from '@/protocol/types';
 import { useConnectionStore } from './connection';
 import { useSnackbarStore } from './snackbar';
 
@@ -38,6 +39,10 @@ export const useDeviceStore = defineStore('device', () => {
   const mode = computed<DeviceMode | null>(() => status.value?.mode ?? null);
   /** The PC audio stream is open (usbMic mode): it drives capture. */
   const usbStreaming = computed(() => status.value?.usbStreaming ?? false);
+  /** What the usbMic stream carries ('mechanical' on firmware without the key). */
+  const usbSource = computed<UsbSource>(() => status.value?.usbSource ?? 'mechanical');
+  /** Sources this board can stream; empty on firmware without `setUsbSource`. */
+  const usbSources = computed<UsbSource[]>(() => status.value?.usbSources ?? []);
 
   /**
    * Runs a status-returning request, storing the result.
@@ -88,6 +93,18 @@ export const useDeviceStore = defineStore('device', () => {
     );
   }
 
+  /**
+   * Selects what the USB audio stream carries in usbMic mode (`setUsbSource`).
+   * RAM only on the device, so it works while the PC records.
+   * @param source New source.
+   * @returns True on success.
+   */
+  function setUsbSource(source: UsbSource): Promise<boolean> {
+    return run('USB audio source change failed', () =>
+      connection.requireTransport().request('setUsbSource', { source }),
+    );
+  }
+
   let timer: ReturnType<typeof setInterval> | null = null;
   function stopPoll(): void {
     if (timer !== null) clearInterval(timer);
@@ -107,5 +124,19 @@ export const useDeviceStore = defineStore('device', () => {
   );
   onScopeDispose(stopPoll);
 
-  return { status, busy, supported, running, mode, usbStreaming, refresh, start, stop, setMode };
+  return {
+    status,
+    busy,
+    supported,
+    running,
+    mode,
+    usbStreaming,
+    usbSource,
+    usbSources,
+    refresh,
+    start,
+    stop,
+    setMode,
+    setUsbSource,
+  };
 });
