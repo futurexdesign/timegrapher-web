@@ -7,8 +7,11 @@
  *
  * On connect it reads the device status and quartz settings to pick the
  * initial panel (the device store polls `getDevice` app-wide).
- * If capture is already running (started elsewhere) it claims the matching
- * subscription.
+ * While capture runs, the shown panel holds its subscription claim, however
+ * the run was started: the Start button, the device already running at
+ * connect, `setDevice` to standalone (which starts the run), or the stand's
+ * own controls. Without this the panel would wait for data that is never
+ * subscribed, while the OLED shows the readings.
  */
 import { ref, watch } from 'vue';
 import ConnectPrompt from '@/components/ConnectPrompt.vue';
@@ -28,8 +31,11 @@ const quartz = useQuartzStore();
 
 const kind = ref<TimegrapherKind>('mechanical');
 const sub = ref<QuartzSubMode>('motor');
+/** {@link init} has picked the panel for this connection. */
+const ready = ref(false);
 
 async function init(): Promise<void> {
+  ready.value = false;
   await device.refresh();
   await quartz.syncSettings();
   const m = quartz.settings?.mode;
@@ -39,9 +45,17 @@ async function init(): Promise<void> {
   } else {
     kind.value = 'mechanical';
   }
-  if (device.running && device.supported) {
-    if (kind.value === 'quartz') await quartz.claim();
-    else await mech.claim();
+  ready.value = true;
+  await claimIfRunning();
+}
+
+/** Claims the shown panel's subscription while the device runs (claims are idempotent). */
+async function claimIfRunning(): Promise<void> {
+  if (!ready.value || !connection.isConnected || !device.supported || !device.running) return;
+  if (kind.value === 'quartz') {
+    if (!quartz.claimed) await quartz.claim();
+  } else if (!mech.claimed) {
+    await mech.claim();
   }
 }
 
@@ -49,9 +63,11 @@ watch(
   () => connection.isConnected,
   (c) => {
     if (c) void init();
+    else ready.value = false;
   },
   { immediate: true },
 );
+watch([() => device.running, kind], () => void claimIfRunning());
 </script>
 
 <template>
